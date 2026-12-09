@@ -63,6 +63,12 @@
 
 ## 未完成
 
+### 0. Trace（现状与落地见 `docs/lyu-trace.md`）
+
+- **档 1 已完成**：`packages/extensions-pi/extensions/trace-recorder.ts` —— 一个 session 一条 trace，落盘内容是会话文件的**逐字节副本**加一份 manifest 索引；`/trace` 看摘要；只有设 `LYU_TRACE_ENDPOINT` 才上传（NDJSON，首行 manifest）。真机验过（副本与原文件 sha1 一致、上传 1 次、TUI 里命令可用）。
+- **档 2 前置已完成**：`src/trace/telemetry.ts` 实现了上游 `TelemetryContext`（span/metrics/propagation），用 `tsc --noEmit` 对 `@earendil-works/pi-telemetry@1.5.2` 做类型级校验 + `scripts/check-trace-telemetry.ts` 做语义自检。
+- **还差一步（core 改动，需单独评估）**：把 adapter 传进 `createModels({ telemetry })`，模型 span 才会真的产生。
+
 ### 1. B — 出站清洗（需求是**反的**，别做错）
 用户要求：**默认把控制块和思考都显示出来**，给开关让人自己关掉。不是默认隐藏。
 

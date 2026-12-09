@@ -1,39 +1,52 @@
 {
-  "name": "@lyu/extensions",
-  "version": "0.2.0",
-  "description": "Lyu 的扩展集合：作为「包」被引擎加载，依赖从本包解析",
-  "type": "module",
-  "pi": {
-    "extensions": [
-      "extensions/codegraph.ts",
-      "extensions/guard.ts",
-      "extensions/memory.ts",
-      "extensions/plannotator-auto.ts",
-      "extensions/stats.ts",
-      "extensions/subagent.ts",
-      "extensions/todo.ts"
-    ]
-  },
-  "files": [
-    "extensions",
-    "src"
-  ],
-  "peerDependencies": {
-    "@earendil-works/pi-agent-core": "*",
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-tui": "*",
-    "typebox": "*"
-  },
-  "dependencies": {
-    "@huggingface/transformers": "^3.7.1"
-  },
-  "engines": {
-    "node": ">=22.19"
-  },
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/WeeeeeKdY/lyu-code.git",
-    "directory": "packages/extensions-pi"
-  },
-  "license": "MIT"
+	"name": "@lyu/extensions",
+	"version": "0.2.0",
+	"description": "Lyu 的扩展集合：作为「包」被引擎加载，依赖从本包解析",
+	"type": "module",
+	"pi": {
+		"extensions": [
+			"extensions/codegraph.ts",
+			"extensions/guard.ts",
+			"extensions/memory.ts",
+			"extensions/plannotator-auto.ts",
+			"extensions/stats.ts",
+			"extensions/render-ui.ts",
+			"extensions/subagent.ts",
+			"extensions/todo.ts",
+			"extensions/trace-recorder.ts"
+		],
+		"skills": [
+			"skills/openui-lang"
+		]
+	},
+	"files": [
+		"extensions",
+		"skills",
+		"src"
+	],
+	"peerDependencies": {
+		"@earendil-works/pi-agent-core": "*",
+		"@earendil-works/pi-ai": "*",
+		"@earendil-works/pi-tui": "*",
+		"typebox": "*"
+	},
+	"dependencies": {
+		"@huggingface/transformers": "^3.7.1",
+		"@openuidev/lang-core": "^1.3.0"
+	},
+	"engines": {
+		"node": ">=22.19"
+	},
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/WeeeeeKdY/lyu-code.git",
+		"directory": "packages/extensions-pi"
+	},
+	"license": "MIT",
+	"devDependencies": {
+		"@earendil-works/pi-telemetry": "1.5.2",
+		"@types/node": "^24.19.4",
+		"typescript": "^5.9.3",
+		"zod": "^4.6.7"
+	}
 }
