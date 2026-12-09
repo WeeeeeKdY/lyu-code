@@ -8,10 +8,24 @@
 
 import type { Hit } from "./search.ts";
 
-/** 整个注入块的上限（字符）。约 400 token，够放 5 条一句话记忆。 */
+/**
+ * 注入块上限（字符）。
+ *
+ * 注意：**引擎的 `estimateTokens` 是按 chars/4 算的，对中文会低估 3–4 倍**。
+ * 实测一个 1598 字符的块（汉字占 44%）真分词器是 1133 token，而引擎只记 400。
+ * 所以这里的注释按真实量级写，别再按 chars/4 想。
+ */
 export const MAX_BLOCK_CHARS = 1600;
 /** 单条记忆最多占多少字符，超了就截断正文（标题永远保留）。 */
 export const MAX_ITEM_CHARS = 320;
+
+/**
+ * brief 档：注入只负责「提醒你有记忆」，不负责把内容搬全。
+ * 2 条 / 400 字符（中文实测 ≈ 300–400 token），深挖交给 `recall` 工具。
+ */
+export const BRIEF_MAX_BLOCK_CHARS = 400;
+export const BRIEF_MAX_ITEM_CHARS = 200;
+export const BRIEF_LIMIT = 2;
 
 export interface FormatOptions {
 	maxBlockChars?: number;
@@ -64,6 +78,29 @@ export function formatMemoryBlock(
 		items = items.slice(0, -1);
 	}
 	return "";
+}
+
+/**
+ * 给 `recall` 工具用的渲染。
+ *
+ * 与注入块的区别：注入要省字节，这里要把**内容**说清楚 —— 模型拿着它就要能直接判断
+ * 「这条是不是我要的那次」。所以带 id、时间、类型、相关度，正文放到 400 字符。
+ */
+export function formatHitsForTool(hits: Hit[], now = Date.now(), bodyChars = 400): string {
+	if (hits.length === 0) return "";
+	const lines: string[] = [];
+	for (const hit of hits) {
+		const { record } = hit;
+		const when = new Date(record.createdAt).toISOString().slice(0, 10);
+		lines.push(
+			`- [${record.id.slice(0, 8)}] ${when}（${relTime(record.createdAt, now)}）· ${record.kind} · 相关度 ${hit.score.toFixed(2)}`,
+			`  ${record.title}`,
+		);
+		const body = record.text.replace(/\n+/g, " ").trim();
+		if (body) lines.push(`  ${body.length > bodyChars ? `${body.slice(0, bodyChars)}…` : body}`);
+		if (record.files.length > 0) lines.push(`  涉及文件：${record.files.slice(0, 4).join("  ")}`);
+	}
+	return lines.join("\n");
 }
 
 /** 给 `/memory search` 的人读渲染。 */

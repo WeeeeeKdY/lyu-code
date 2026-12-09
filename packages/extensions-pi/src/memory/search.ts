@@ -99,6 +99,38 @@ export function lexicalOverlap(record: MemoryRecord, queryText: string): number 
 	return shared;
 }
 
+/**
+ * 查询里的「硬标识符」：拉丁字母/数字标识（openui、render_ui、TraceRecorder）。
+ *
+ * 为什么单独抽：中文 bigram 门槛形同虚设 —— 「记忆」这种词几乎每条记录都有，
+ * 于是「关于 OpenUI 的记忆」能把讲上下文窗口的无关记录也筛进来。
+ * 但一旦查询里有 `render_ui` 这种标识符，要求记录真的提到它，精确度立刻不一样。
+ */
+export function identifierTokens(query: string): string[] {
+	const out: string[] = [];
+	for (const token of tokens(query)) {
+		if (token.length >= 3 && /^[a-z0-9_.-]+$/i.test(token)) out.push(token.toLowerCase());
+	}
+	return out;
+}
+
+/**
+ * 有硬标识符时，只留真的提到它的那些命中。
+ *
+ * 返回 `weak: true` 表示「查询里有明确标识符，却没有一条记录提到它」——
+ * 这大概就是没记过，应该老实说没查到，而不是拿相似度 0.6 的噪声充数。
+ */
+export function filterByIdentifiers(hits: Hit[], query: string): { hits: Hit[]; weak: boolean } {
+	const identifiers = identifierTokens(query);
+	if (identifiers.length === 0) return { hits, weak: false };
+	const precise = hits.filter((hit) => {
+		const haystack = `${hit.record.title}\n${hit.record.text}\n${hit.record.files.join(" ")}`.toLowerCase();
+		return identifiers.some((identifier) => haystack.includes(identifier));
+	});
+	if (precise.length > 0) return { hits: precise, weak: false };
+	return { hits, weak: true };
+}
+
 export function searchMemory(
 	store: LoadedStore,
 	queryVector: Float32Array,

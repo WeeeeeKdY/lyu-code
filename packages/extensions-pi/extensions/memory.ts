@@ -14,8 +14,8 @@
 import { Type } from "typebox";
 import { captureFromMessages, makeNote } from "../src/memory/capture.ts";
 import { describeEmbedderProblem, embed, embedMany, isEmbedderReady, readyWithin, warmup } from "../src/memory/embed.ts";
-import { formatHitsForHuman, formatMemoryBlock } from "../src/memory/format.ts";
-import { keywordSearch, searchMemory, type Hit } from "../src/memory/search.ts";
+import { formatHitsForHuman, formatHitsForTool, formatMemoryBlock, BRIEF_LIMIT, BRIEF_MAX_BLOCK_CHARS, BRIEF_MAX_ITEM_CHARS } from "../src/memory/format.ts";
+import { keywordSearch, searchMemory, filterByIdentifiers, type Hit } from "../src/memory/search.ts";
 import { appendRecord, loadStore, projectKey } from "../src/memory/store.ts";
 import type { MemoryRecord } from "../src/memory/types.ts";
 
@@ -25,6 +25,27 @@ const CAPTURE_DEBOUNCE_MS = 20_000;
 const WAIT_FOR_EMBEDDER_MS = 600;
 /** 子代理会带 PI_MEMORY_MODE=off：它们不该重复注入记忆，也不该写记忆。 */
 const DISABLED = process.env.PI_MEMORY_MODE === "off";
+
+/**
+ * 注入档位。
+ *
+ *   brief（默认）—— 2 条 / 400 字符，只负责「提醒你有记忆」，深挖交给 recall 工具
+ *   full        —— 5 条 / 1600 字符，旧行为（每轮 ~1100–1600 token）
+ *   off         —— 不注，完全靠 recall
+ *
+ * 为什么默认 brief 而不是 off：模型不会去查它不知道自己忘掉的东西。
+ * 留一小块的成本是每轮 ~300 token，换的是「用户提到上次时不会现编」。
+ */
+type InjectMode = "off" | "brief" | "full";
+
+function resolveInjectMode(): InjectMode {
+	const raw = (process.env.LYU_MEMORY_INJECT ?? process.env.PI_MEMORY_INJECT ?? "").trim().toLowerCase();
+	if (raw === "off" || raw === "0" || raw === "no" || raw === "false") return "off";
+	if (raw === "full" || raw === "all") return "full";
+	return "brief";
+}
+
+const INJECT_MODE: InjectMode = resolveInjectMode();
 
 /** 因为嵌入器不可用而没存下来的条数。用来在 /memory 里说真话。 */
 let skippedWrites = 0;
@@ -175,6 +196,7 @@ export default function memoryExtension(pi: any) {
 			const prompt = String(event?.prompt ?? "").trim();
 			state.lastPrompt = prompt;
 			if (DISABLED || !prompt) return;
+			if (INJECT_MODE === "off") return;
 			// 嵌入器没准备好就先短等一小会儿（有界，不阻塞），还不行就跳过这一轮
 			if (!isEmbedderReady() && !(await readyWithin(WAIT_FOR_EMBEDDER_MS))) {
 				warmup();
@@ -185,21 +207,40 @@ export default function memoryExtension(pi: any) {
 			if (store.records.length === 0) return;
 
 			const queryVector = await embed(prompt.slice(0, 2000));
+			const brief = INJECT_MODE === "brief";
+			const limit = brief ? BRIEF_LIMIT : undefined;
 			let hits: Hit[] = [];
 			if (queryVector && store.dim === queryVector.length) {
 				hits = searchMemory(store, queryVector, {
 					project: state.project,
 					excludeIds: state.injected,
 					queryText: prompt,
+					...(limit ? { limit } : {}),
 				});
 			}
 			if (hits.length === 0) {
 				// 向量不可用时退化为关键词，至少别装作不认识
-				hits = keywordSearch(store, prompt, { excludeIds: state.injected, limit: 3 });
+				hits = keywordSearch(store, prompt, {
+					excludeIds: state.injected,
+					limit: brief ? BRIEF_LIMIT : 3,
+				});
 			}
+			// 查询里有明确标识符（openui / render_ui），却没有一条记录提到它
+			// ⇒ 大概真没记过。这时宁可不注入，也别拿相似度 0.6 的噪声填上下文。
+			const gated = filterByIdentifiers(hits, prompt);
+			if (gated.weak) return;
+			// 本次会话自己写的记录不要注回来：那些内容就在上文里，注了是纯浪费
+			// （测试时尤其明显：能把刚刚那句提问又当「记忆」推到上下文里）。
+			hits = gated.hits.filter(
+				(hit) => !state.sessionId || hit.record.sessionId !== state.sessionId,
+			);
+			if (hits.length === 0) return;
 			if (hits.length === 0) return;
 
-			const block = formatMemoryBlock(hits);
+			const block = formatMemoryBlock(
+				hits,
+				brief ? { maxBlockChars: BRIEF_MAX_BLOCK_CHARS, maxItemChars: BRIEF_MAX_ITEM_CHARS } : {},
+			);
 			if (!block) return;
 			if (process.env.PI_MEMORY_DEBUG === "1") {
 				// 只算长度不算内容：内容可能含敏感词，不该落日志
@@ -263,6 +304,99 @@ export default function memoryExtension(pi: any) {
 		},
 	});
 
+	pi.registerTool({
+		name: "recall",
+		label: "回忆",
+		description:
+			"从长期记忆里检索以前会话的结论、约定、踩过的坑。当用户说「上次/之前/我们讨论过/以前遇到过」，或你要依赖一个过去的决定才能回答时，**先查这里再回答**，不要凭印象编。查不到就说没记过。",
+		promptSnippet: "recall: 检索跨会话记忆（用户提到上次/之前、或要依赖历史决定时先查）",
+		parameters: Type.Object({
+			query: Type.Optional(
+				Type.String({ description: "要回忆什么，一句话或几个关键词；留空则用当前用户请求" }),
+			),
+			limit: Type.Optional(Type.Number({ description: "最多几条，默认 5，上限 10" })),
+		}),
+		async execute(_toolCallId: string, params: { query?: string; limit?: number }) {
+			try {
+				const query =
+					String(params?.query ?? "").trim() || String(state.lastPrompt ?? "").trim();
+				if (!query) {
+					return {
+						content: [{ type: "text", text: "没说查什么，也没拿到当前请求。" }],
+						isError: true,
+					};
+				}
+				const store = loadStore();
+				if (store.records.length === 0) {
+					return { content: [{ type: "text", text: "记忆库是空的，没有可回忆的东西。" }] };
+				}
+				const limit = Math.min(Math.max(Math.round(Number(params?.limit ?? 5) || 5), 1), 10);
+
+				if (!isEmbedderReady()) await readyWithin(WAIT_FOR_EMBEDDER_MS);
+				const queryVector = isEmbedderReady() ? await embed(query.slice(0, 2000)) : null;
+
+				let hits: Hit[] = [];
+				if (queryVector && store.dim === queryVector.length) {
+					hits = searchMemory(store, queryVector, {
+						project: state.project,
+						queryText: query,
+						minScore: 0.45,
+						limit,
+					});
+				}
+				// 向量不可用或没命中时退回关键词：宁可粗一点，也别空手回去。
+				if (hits.length === 0) hits = keywordSearch(store, query, { limit });
+
+				const gated = filterByIdentifiers(hits, query);
+				if (gated.hits.length === 0 || gated.weak) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `没查到和「${query.slice(0, 60)}」相关的记忆。记忆库里没有真提到这些关键词的记录 —— 当没记过处理，不要凭印象编。`,
+							},
+						],
+						details: { count: 0, query, weak: true },
+					};
+				}
+				hits = gated.hits;
+				// 本会话自己的记录不返回：它就在上文里（与注入侧同一个理由）。
+				const foreign = hits.filter(
+					(hit) => !state.sessionId || hit.record.sessionId !== state.sessionId,
+				);
+				if (foreign.length > 0) hits = foreign;
+
+				// 已经给模型看过的，就别在下一轮再注入一次。
+				for (const hit of hits) state.injected.add(hit.record.id);
+
+				let text = formatHitsForTool(hits, Date.now(), 300);
+				// 工具结果也是上下文：太长就截，别让一次 recall 比注入还贵。
+				const MAX_RESULT_CHARS = 2400;
+				if (text.length > MAX_RESULT_CHARS) {
+					text = `${text.slice(0, MAX_RESULT_CHARS)}\n（结果过长已截断，共 ${hits.length} 条；需要更多就用更具体的关键词再查一次）`;
+				}
+
+				return {
+					content: [{ type: "text", text }],
+					details: {
+						count: hits.length,
+						query,
+						chars: text.length,
+						ids: hits.map((hit) => hit.record.id.slice(0, 8)),
+					},
+				};
+			} catch (err) {
+				logError("recall", err);
+				return {
+					content: [
+						{ type: "text", text: "检索记忆时出错（不影响继续干活，当没记过也行）。" },
+					],
+					isError: true,
+				};
+			}
+		},
+	});
+
 	pi.registerCommand("memory", {
 		description: "记忆：/memory [stats|list|search <词>|add <内容>]",
 		async handler(args: string, ctx: any) {
@@ -289,6 +423,7 @@ export default function memoryExtension(pi: any) {
 					const lines = [
 						`记忆库：${store.records.length} 条，维度 ${store.dim || "未建"}`,
 						`本项目：${state.project}`,
+						`注入档位：${INJECT_MODE}（brief=2 条/400 字符，full=5 条/1600，off=不注）`,
 						`嵌入器：${embedderLine}`,
 					];
 					if (skippedWrites > 0) {
