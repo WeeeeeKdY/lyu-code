@@ -86,18 +86,46 @@ export interface LoadedStore {
 	dim: number;
 }
 
+/** 取代操作行。与记录行共用同一个文件，靠 `op` 字段区分（append-only）。 */
+interface SupersedeOp {
+	op: "supersede";
+	target: string;
+	by: string;
+	at: number;
+	score?: number;
+}
+
+/** 把 op 应用到已加载的记录上。目标不存在就静默跳过。 */
+function applySupersedeOp(byId: Map<string, MemoryRecord>, op: SupersedeOp): void {
+	const target = byId.get(op.target);
+	if (!target) return;
+	if (target.status === "superseded") return;
+	target.status = "superseded";
+	target.supersededBy = op.by;
+	target.supersededAt = op.at;
+}
+
 /** 读全库。向量条数与记录数不一致时按较短的对齐（坏文件不该炸掉整个记忆）。 */
 export function loadStore(dir = MEMORY_DIR): LoadedStore {
 	const p = memoryPaths(dir);
 	if (!existsSync(p.records)) return { records: [], vectors: new Float32Array(0), dim: 0 };
 
 	const records: MemoryRecord[] = [];
+	const byId = new Map<string, MemoryRecord>();
 	for (const line of readFileSync(p.records, "utf-8").split("\n")) {
 		const trimmed = line.trim();
 		if (!trimmed) continue;
 		try {
-			const parsed = JSON.parse(trimmed) as MemoryRecord;
-			if (parsed && typeof parsed.id === "string") records.push(parsed);
+			const parsed = JSON.parse(trimmed) as MemoryRecord & Partial<SupersedeOp>;
+			// op 行不是记录，不进 records（否则 records↔vectors 的行序对齐就断了）
+			if (parsed && parsed.op === "supersede") {
+				applySupersedeOp(byId, parsed as SupersedeOp);
+				continue;
+			}
+			if (parsed && typeof parsed.id === "string") {
+				records.push(parsed);
+				byId.set(parsed.id, parsed);
+			}
 		} catch {
 			/* 单行坏掉就跳过，不影响其余 */
 		}
@@ -122,10 +150,34 @@ export function loadStore(dir = MEMORY_DIR): LoadedStore {
 	return { records, vectors, dim };
 }
 
+export interface AppendOptions {
+	/** 被这条新记录取代的旧记录 id（写在记录行之后，作为 op 行） */
+	supersedes?: string[];
+	supersededAt?: number;
+	supersedeScore?: number;
+}
+
 export interface AppendResult {
 	ok: boolean;
 	reason?: string;
 	record?: MemoryRecord;
+	superseded?: string[];
+}
+
+/** 生成 supersede op 行（每行一个目标）。 */
+function supersedeOpLines(by: string, options: AppendOptions): string {
+	const at = options.supersededAt ?? Date.now();
+	return (options.supersedes ?? [])
+		.map((target) =>
+			`${JSON.stringify({
+				op: "supersede",
+				target,
+				by,
+				at,
+				...(options.supersedeScore === undefined ? {} : { score: Number(options.supersedeScore.toFixed(3)) }),
+			})}\n`,
+		)
+		.join("");
 }
 
 /**
@@ -135,12 +187,17 @@ export interface AppendResult {
 export function appendRecord(
 	record: MemoryRecord,
 	vector: Float32Array,
+	/** 第三参数可以给 options，也可以直接给目录（旧调用/测试这么用） */
+	optionsOrDir: AppendOptions | string = {},
 	dir = MEMORY_DIR,
 ): AppendResult {
+	const options: AppendOptions = typeof optionsOrDir === "string" ? {} : optionsOrDir;
+	const targetDir = typeof optionsOrDir === "string" ? optionsOrDir : dir;
+	const supersedes = (options.supersedes ?? []).filter((id) => id && id !== record.id);
 	return (
 		withLock(() => {
-			const p = memoryPaths(dir);
-			const existing = loadStore(dir);
+			const p = memoryPaths(targetDir);
+			const existing = loadStore(targetDir);
 			if (existing.records.some((r) => r.hash === record.hash)) {
 				return { ok: false, reason: "duplicate" };
 			}
@@ -155,10 +212,16 @@ export function appendRecord(
 			}
 
 			appendFileSync(p.records, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+			// 取代行写在记录行之后：加载时单遍应用，目标记录肯定已经读到了
+			if (supersedes.length > 0) {
+				appendFileSync(p.records, supersedeOpLines(record.id, { ...options, supersedes }), {
+					mode: 0o600,
+				});
+			}
 			appendFileSync(p.vectors, Buffer.from(vector.buffer.slice(0)), { mode: 0o600 });
 			writeAtomicSync(p.meta, JSON.stringify({ dim, count: existing.records.length + 1 }));
-			return { ok: true, record };
-		}, dir) ?? { ok: false, reason: "locked" }
+			return { ok: true, record, ...(supersedes.length > 0 ? { superseded: supersedes } : {}) };
+		}, targetDir) ?? { ok: false, reason: "locked" }
 	);
 }
 

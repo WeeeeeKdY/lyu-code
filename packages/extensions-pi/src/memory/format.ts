@@ -98,6 +98,14 @@ export function formatHitsForTool(hits: Hit[], now = Date.now(), bodyChars = 400
 		);
 		const body = record.text.replace(/\n+/g, " ").trim();
 		if (body) lines.push(`  ${body.length > bodyChars ? `${body.slice(0, bodyChars)}…` : body}`);
+		// 证据只在 recall 里展开：注入块要省字节，查证要看得见原文
+		if (record.evidence) {
+			const evidence = record.evidence.replace(/\n+/g, " ").trim();
+			if (evidence && evidence !== body) {
+				const clipped = evidence.length > 240 ? `${evidence.slice(0, 240)}…` : evidence;
+				lines.push(`  证据（原文摘录）：${clipped}`);
+			}
+		}
 		if (record.files.length > 0) lines.push(`  涉及文件：${record.files.slice(0, 4).join("  ")}`);
 	}
 	return lines.join("\n");

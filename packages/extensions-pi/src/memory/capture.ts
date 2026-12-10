@@ -10,7 +10,7 @@
  * 需要更好的摘要时再挂模型（`complete()` 已验证扩展可用），但默认不开。
  */
 
-import { clampText, oneLine, type MemoryKind } from "./types.ts";
+import { clampText, oneLine, MAX_EVIDENCE, MAX_TEXT, type MemoryKind } from "./types.ts";
 import { contentHash, projectKey } from "./store.ts";
 import type { MemoryRecord } from "./types.ts";
 
@@ -67,6 +67,55 @@ export interface CaptureOptions {
 }
 
 /**
+ * 提炼：把一段回答压成一条「事实」。
+ *
+ * 启发式，不调模型（成本理由见文件头）。做的事就是——拿开头的结论性句子：
+ *   - 丢掉代码块、标题行、分隔线、表格、引用
+ *   - 去掉列表符号
+ *   - 第一段就够（后面通常是展开和例子）
+ *   - 超过上限时优先断在句号/分号处，而不是随便切
+ *
+ * 为什么重要：整段回答直接入库会把「例子、表格、代码」也算进相似度，
+ * 实测会让检索把不相关的会话拽进来。
+ */
+export function distill(raw: string, max = MAX_TEXT): string {
+	const lines = raw.split("\n").map((line) => line.trim());
+	const kept: string[] = [];
+	let inFence = false;
+	for (const line of lines) {
+		if (line.startsWith("```")) {
+			inFence = !inFence;
+			continue;
+		}
+		if (inFence) continue;
+		if (!line) {
+			// 第一段结束就停：后面是展开/例子，不是结论
+			if (kept.length > 0) break;
+			continue;
+		}
+		if (/^#{1,6}\s/.test(line)) continue;
+		if (/^[-=_*]{3,}$/.test(line)) continue;
+		if (line.startsWith("|") || line.startsWith(">")) continue;
+		kept.push(line.replace(/^[-*+]\s+/, "").replace(/^\d+[.)]\s+/, ""));
+		if (kept.join(" ").length >= max) break;
+	}
+
+	let fact = kept.join(" ").replace(/\s+/g, " ").trim();
+	if (!fact) fact = raw.replace(/\s+/g, " ").trim();
+	if (!fact) return "";
+	if (fact.length <= max) return fact;
+
+	const head = fact.slice(0, max);
+	const cut = Math.max(
+		head.lastIndexOf("。"),
+		head.lastIndexOf("；"),
+		head.lastIndexOf("！"),
+		head.lastIndexOf("？"),
+	);
+	return cut >= Math.floor(max * 0.5) ? head.slice(0, cut + 1) : `${head.trimEnd()}…`;
+}
+
+/**
  * 从一段消息里抽记忆。抽不出有用东西时返回 null（空会话不入库）。
  */
 export function captureFromMessages(
@@ -99,16 +148,20 @@ export function captureFromMessages(
 	const project = projectKey(options.cwd);
 	const kind = options.kind ?? "session";
 	const createdAt = options.now ?? Date.now();
+	// text 只放事实（参与向量索引），整段回答放 evidence（只在 recall 里展开）
+	const evidence = clampText(lastAssistant, MAX_EVIDENCE);
+	const fact = distill(lastAssistant, MAX_TEXT) || clampText(lastAssistant, MAX_TEXT);
 	return {
 		id: `m-${createdAt.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
 		project,
 		kind,
 		title,
-		text: body,
+		text: fact,
+		...(evidence && evidence !== fact ? { evidence } : {}),
 		files,
 		createdAt,
 		sessionId: options.sessionId,
-		hash: contentHash(project, kind, title, body),
+		hash: contentHash(project, kind, title, fact),
 	};
 }
 
@@ -117,18 +170,22 @@ export function makeNote(
 	text: string,
 	options: CaptureOptions & { title?: string },
 ): MemoryRecord | null {
-	const body = clampText(text);
-	if (!body) return null;
+	const raw = text.trim();
+	if (!raw) return null;
 	const project = projectKey(options.cwd);
 	const title = oneLine(options.title ?? text);
 	const kind = options.kind ?? "note";
 	const createdAt = options.now ?? Date.now();
+	// 显式记的内容本身就是事实，不再提炼；但超长时原文另存一份证据
+	const body = clampText(raw, MAX_TEXT);
+	const evidence = clampText(raw, MAX_EVIDENCE);
 	return {
 		id: `m-${createdAt.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
 		project,
 		kind,
 		title,
 		text: body,
+		...(evidence && evidence !== body ? { evidence } : {}),
 		files: [],
 		createdAt,
 		sessionId: options.sessionId,

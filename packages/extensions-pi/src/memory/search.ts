@@ -41,6 +41,8 @@ export interface SearchOptions {
 	limit?: number;
 	/** 本次会话已注入过的 id，避免同一轮反复推同一条 */
 	excludeIds?: Set<string>;
+	/** 默认不返回已被取代的记录；想知道「以前的结论」时打开 */
+	includeSuperseded?: boolean;
 	project?: string;
 	/** 原始查询文本。给了才做词汇门；不给就纯向量（测试/调试用） */
 	queryText?: string;
@@ -141,6 +143,7 @@ export function searchMemory(
 		minScore = DEFAULT_MIN_SCORE,
 		limit = DEFAULT_LIMIT,
 		excludeIds,
+		includeSuperseded,
 		project,
 		queryText,
 		requireLexical = queryText !== undefined,
@@ -155,6 +158,8 @@ export function searchMemory(
 	for (let i = 0; i < count; i++) {
 		const record = store.records[i];
 		if (excludeIds?.has(record.id)) continue;
+		// 被取代的旧结论默认不参与检索：它是证据，不是答案
+		if (!includeSuperseded && record.status === "superseded") continue;
 
 		let score = cosine(store.vectors, queryVector, i * dim, dim);
 		if (project && record.project === project) score += projectBoost;
@@ -176,13 +181,14 @@ export function keywordSearch(
 	query: string,
 	options: SearchOptions = {},
 ): Hit[] {
-	const { limit = DEFAULT_LIMIT, excludeIds } = options;
+	const { limit = DEFAULT_LIMIT, excludeIds, includeSuperseded } = options;
 	const queryTokens = tokens(query);
 	if (queryTokens.size === 0) return [];
 
 	const hits: Hit[] = [];
 	for (const record of store.records) {
 		if (excludeIds?.has(record.id)) continue;
+		if (!includeSuperseded && record.status === "superseded") continue;
 		const overlap = lexicalOverlap(record, query);
 		if (overlap === 0) continue;
 		hits.push({ record, score: overlap / queryTokens.size, overlap });

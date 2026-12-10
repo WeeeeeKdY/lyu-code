@@ -16,6 +16,7 @@ import { captureFromMessages, makeNote } from "../src/memory/capture.ts";
 import { describeEmbedderProblem, embed, embedMany, isEmbedderReady, readyWithin, warmup } from "../src/memory/embed.ts";
 import { formatHitsForHuman, formatHitsForTool, formatMemoryBlock, BRIEF_LIMIT, BRIEF_MAX_BLOCK_CHARS, BRIEF_MAX_ITEM_CHARS } from "../src/memory/format.ts";
 import { keywordSearch, searchMemory, filterByIdentifiers, type Hit } from "../src/memory/search.ts";
+import { findSuperseded, supersedeThreshold } from "../src/memory/supersede.ts";
 import { appendRecord, loadStore, projectKey } from "../src/memory/store.ts";
 import type { MemoryRecord } from "../src/memory/types.ts";
 
@@ -49,6 +50,8 @@ const INJECT_MODE: InjectMode = resolveInjectMode();
 
 /** 因为嵌入器不可用而没存下来的条数。用来在 /memory 里说真话。 */
 let skippedWrites = 0;
+/** 本次进程里被新结论取代的旧记录条数，`/memory` 里显示。 */
+let supersededWrites = 0;
 
 interface SessionState {
 	sessionId?: string;
@@ -71,22 +74,55 @@ function logError(where: string, err: unknown): void {
 	console.error(`[memory] ${where}: ${err instanceof Error ? err.message : String(err)}`);
 }
 
-/** 写一条记忆：嵌入 + 落盘。全程 try/catch，失败就只是「没记住」。 */
-async function persist(record: MemoryRecord | null): Promise<boolean> {
-	if (!record) return false;
-	if (process.env.PI_MEMORY_MODE === "off") return false;
+interface PersistOutcome {
+	ok: boolean;
+	/** 这次写入取代了几条旧结论（0 表示没有冲突） */
+	superseded: number;
+}
+
+/** 写一条记忆：嵌入 + 找冲突 + 落盘。全程 try/catch，失败就只是「没记住」。 */
+async function persist(
+	record: MemoryRecord | null,
+	explicitSupersedes: string[] = [],
+): Promise<PersistOutcome> {
+	if (!record) return { ok: false, superseded: 0 };
+	if (process.env.PI_MEMORY_MODE === "off") return { ok: false, superseded: 0 };
 	try {
 		const vector = await embed(`${record.title}\n${record.text}`);
 		if (!vector) {
 			// 没向量就是没存下来——计数，不要装作记住了
 			skippedWrites++;
-			return false;
+			return { ok: false, superseded: 0 };
 		}
-		const result = appendRecord(record, vector);
-		return result.ok;
+		const store = loadStore();
+		// 显式指定的优先（模型刚用 recall 看到过 id，它比余弦更清楚哪条该被推翻）
+		// recall 里显示的是 8 位短 id，模型抄回来的也是短的 —— 必须支持前缀匹配，
+		// 否则显式取代会静默全部失效（实测踩过）。
+		const active = store.records.filter((r) => r.status !== "superseded");
+		const resolveId = (raw: string): string | null => {
+			const want = String(raw ?? "").trim();
+			if (!want) return null;
+			const exact = active.find((r) => r.id === want);
+			if (exact) return exact.id;
+			const matches = active.filter((r) => r.id.startsWith(want));
+			return matches.length === 1 ? matches[0].id : null; // 前缀不唯一就不猜
+		};
+		const explicit = [
+			...new Set(explicitSupersedes.map(resolveId).filter((id): id is string => Boolean(id))),
+		];
+		// 自动那一路只在没显式指定时才跑，避免两套判断互相打架
+		const match = explicit.length > 0 ? { ids: [], bestScore: 0 } : findSuperseded(store, record, vector);
+		const supersedes = [...explicit, ...match.ids.filter((id) => !explicit.includes(id))];
+		const result = appendRecord(record, vector, {
+			supersedes,
+			supersededAt: Date.now(),
+			...(match.ids.length > 0 ? { supersedeScore: match.bestScore } : {}),
+		});
+		if (result.ok && result.superseded?.length) supersededWrites += result.superseded.length;
+		return { ok: result.ok, superseded: result.superseded?.length ?? 0 };
 	} catch (err) {
 		logError("persist", err);
-		return false;
+		return { ok: false, superseded: 0 };
 	}
 }
 
@@ -268,15 +304,24 @@ export default function memoryExtension(pi: any) {
 		label: "记住",
 		description:
 			"把值得跨会话保留的信息写进长期记忆（用户偏好、项目约定、踩过的坑、做出的决定）。只在确实该记住时调用，不要记流水账。",
-		promptSnippet: "remember: 写一条跨会话的长期记忆",
+		promptSnippet: "remember: 写一条跨会话的长期记忆（推翻旧结论时用 supersedes 指名旧 id）",
 		parameters: Type.Object({
 			text: Type.String({ description: "要记住的内容，写成未来能独立看懂的完整句子" }),
 			title: Type.Optional(Type.String({ description: "一行标题，留空则截取正文" })),
 			kind: Type.Optional(
 				Type.String({ description: "类型：note / decision / pitfall，默认 note" }),
 			),
+			supersedes: Type.Optional(
+				Type.Array(Type.String(), {
+					description:
+						"要取代的旧记忆 id（recall 结果里的 [xxxxxxxx]）。当这条结论推翻了以前记过的某条时填，旧记录会被标为失效但原文保留。",
+				}),
+			),
 		}),
-		async execute(_toolCallId: string, params: { text: string; title?: string; kind?: string }) {
+		async execute(
+			_toolCallId: string,
+			params: { text: string; title?: string; kind?: string; supersedes?: string[] },
+		) {
 			const text = String(params?.text ?? "").trim();
 			if (!text) {
 				return { content: [{ type: "text", text: "没写内容，跳过。" }], isError: true };
@@ -289,17 +334,20 @@ export default function memoryExtension(pi: any) {
 				title: params.title,
 				kind,
 			});
-			const ok = await persist(record);
+			const outcome = await persist(record, Array.isArray(params.supersedes) ? params.supersedes : []);
+			const title = record?.title ?? text.slice(0, 60);
 			return {
 				content: [
 					{
 						type: "text",
-						text: ok
-							? `已记住：${record?.title ?? text.slice(0, 60)}`
+						text: outcome.ok
+							? outcome.superseded > 0
+								? `已记住：${title}\n（同时把 ${outcome.superseded} 条被这次推翻的旧记录标为失效，原文仍保留）`
+								: `已记住：${title}`
 							: "记忆没写成功（嵌入模型不可用或重复内容），不影响当前会话。",
 					},
 				],
-				isError: !ok,
+				isError: !outcome.ok,
 			};
 		},
 	});
@@ -424,6 +472,9 @@ export default function memoryExtension(pi: any) {
 						`记忆库：${store.records.length} 条，维度 ${store.dim || "未建"}`,
 						`本项目：${state.project}`,
 						`注入档位：${INJECT_MODE}（brief=2 条/400 字符，full=5 条/1600，off=不注）`,
+						`冲突替换：${supersedeThreshold() > 0 ? "开" : "关"}（阈值 ${supersedeThreshold()}）${
+							supersededWrites > 0 ? ` · 本次已取代 ${supersededWrites} 条` : ""
+						}`,
 						`嵌入器：${embedderLine}`,
 					];
 					if (skippedWrites > 0) {
