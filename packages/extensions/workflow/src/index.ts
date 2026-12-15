@@ -904,9 +904,16 @@ function validateWorkflow(wf: Workflow, requireExecutable = true): void {
   }
   if (!requireExecutable) return; // 草稿允许未连接、未配置的节点；运行前再做完整校验。
   const inputId = wf.nodes.find(n => n.type === "input")!.id;
+  // 可达性用 BFS（以前借 topoLayers 顺带算的，但那个函数一遇环就抛）。
   const reachable = new Set([inputId]);
-  for (const layer of topoLayers(wf.nodes, wf.edges)) for (const n of layer) {
-    if (reachable.has(n.id)) for (const edge of wf.edges.filter(e => e.source === n.id)) reachable.add(edge.target);
+  const bfs = [inputId];
+  while (bfs.length > 0) {
+    const current = bfs.shift()!;
+    for (const edge of wf.edges) {
+      if (edge.source !== current || reachable.has(edge.target)) continue;
+      reachable.add(edge.target);
+      bfs.push(edge.target);
+    }
   }
   if (reachable.size !== wf.nodes.length) throw new Error("所有节点必须从 Input 可达；请检查悬空节点");
   for (const node of wf.nodes) {
@@ -996,30 +1003,91 @@ function launchRun(wf: Workflow, state: RunState, input: string): void {
   });
 }
 
+/**
+ * 执行器：波次（superstep）调度 —— 支持回边。
+ *
+ * 旧版按拓扑分层跑，一遇环就抛（「请用 For 节点表达循环」）。但 agent 之间本来就要来回
+ * （agent1 → agent2 → agent1：后者还需要问前者更多信息），图上成环是最自然的写法。
+ *
+ * 现在的模型（LangGraph 那种 superstep）：
+ *   - 每条边带 epoch：上游每跑完一次 +1；下游记下自己消费到哪个 epoch，只有更新的才触发。
+ *   - 每一轮：挑出「上游就绪、且这条边还没被本节点消费过」的节点并发跑；
+ *     跑完的节点如果又收到新的上游（回边），重新变回 pending 再跑。
+ *   - 全局预算：单个节点最多执行 globalMaxLoops 次，超了直接报错中止。
+ *
+ * 无环图上与原行为一致：每个节点只跑一次，且等上游都跑完（同 wave 并发）。
+ */
 async function runWorkflow(wf: Workflow, state: RunState, input: string, signal: AbortSignal): Promise<void> {
-  const layers = topoLayers(wf.nodes, wf.edges);
-  state.iteration = 1;
-  for (const layer of layers) {
-    if (!isRunLive(state)) return;
-    const ready = layer.filter(n => {
-      if (state.results[n.id]?.status !== "pending") return false;
-      if (wf.edges.some(e => e.sourcePort === "body" && e.target === n.id)) {
-        state.results[n.id] = { status: "skipped" };
-        return false;
-      }
-      if (n.type === "input") return true;
-      const active = activeIncoming(n.id, wf, state);
-      if (active.length) return true;
-      state.results[n.id] = { status: "skipped" };
-      return false;
+  const isForBody = (id: string) => wf.edges.some(e => e.sourcePort === "body" && e.target === id);
+  const outputId = wf.nodes.find(n => n.type === "output")!.id;
+  const budget = Number.isFinite(wf.globalMaxLoops) && wf.globalMaxLoops > 0 ? wf.globalMaxLoops : 10;
+
+  /** 节点跑完的次数（epoch）；续跑时复用的节点从 1 起算 */
+  const epochs = new Map<string, number>();
+  /** 下游 → (上游 → 已消费到的 epoch) */
+  const consumed = new Map<string, Map<string, number>>();
+  /** 节点已经执行过几次（含正在跑的那次） */
+  const execCount = new Map<string, number>();
+
+  // 续跑：被复用的 done/skipped 节点当作「已经跑过一轮、其上游也消费过」，
+  // 否则会被回边逻辑误判成「有新上游」而重跑。
+  for (const node of wf.nodes) {
+    const status = state.results[node.id]?.status;
+    if (status !== "done" && status !== "skipped") continue;
+    epochs.set(node.id, 1);
+    const seen = new Map<string, number>();
+    for (const edge of wf.edges) if (edge.target === node.id) seen.set(edge.source, 1);
+    consumed.set(node.id, seen);
+  }
+
+  const isFresh = (nodeId: string): boolean => {
+    const seen = consumed.get(nodeId);
+    return activeIncoming(nodeId, wf, state).some(
+      edge => (epochs.get(edge.source) ?? 0) > (seen?.get(edge.source) ?? 0),
+    );
+  };
+
+  let wave = 0;
+  while (isRunLive(state)) {
+    // 回边：已经跑完的节点如果又收到新上游，就重新变回 pending
+    for (const node of wf.nodes) {
+      const result = state.results[node.id];
+      if (!result || result.status !== "done" || isForBody(node.id)) continue;
+      if (isFresh(node.id)) result.status = "pending";
+    }
+
+    const ready = wf.nodes.filter(node => {
+      const result = state.results[node.id];
+      if (!result || result.status !== "pending") return false;
+      if (isForBody(node.id)) return false; // For 的 body 由 For 节点自己驱动
+      if (node.type === "input") return (epochs.get(node.id) ?? 0) === 0;
+      return isFresh(node.id);
     });
+    if (ready.length === 0) break;
+
+    wave += 1;
+    state.iteration = wave;
+
     await Promise.all(ready.map(async node => {
+      // 先记下这次消费到的上游 epoch：同一条边不会重复触发
+      const seen = consumed.get(node.id) ?? new Map<string, number>();
+      for (const edge of wf.edges) if (edge.target === node.id) seen.set(edge.source, epochs.get(edge.source) ?? 0);
+      consumed.set(node.id, seen);
+
+      const execs = (execCount.get(node.id) ?? 0) + 1;
+      execCount.set(node.id, execs);
+      if (execs > budget) {
+        throw new Error(
+          `节点「${node.label}」已执行 ${execs} 次，超过全局循环上限 globalMaxLoops=${budget} —— 像是死循环，已中止`,
+        );
+      }
+
       const ns = state.results[node.id]!;
       ns.status = "running";
       state.currentStep = node.id;
       broadcast("run:state", { workflowId: wf.id, state });
       if (node.type === "input") ns.output = input;
-      else if (node.type === "agent") ns.output = await executeAgentNode(node, collectUpstream(node.id, wf, state), signal, { workflowId: wf.id, iteration: state.iteration });
+      else if (node.type === "agent") ns.output = await executeAgentNode(node, collectUpstream(node.id, wf, state), signal, { workflowId: wf.id, iteration: execs });
       else if (node.type === "if") {
         const value = activeIncoming(node.id, wf, state).map(e => sourceOutput(e, wf, state)).join("\n");
         ns.output = evaluateIf(node, value) ? "true" : "false";
@@ -1047,12 +1115,18 @@ async function runWorkflow(wf: Workflow, state: RunState, input: string, signal:
         state.finalOutput = ns.output;
       }
       if (signal.aborted) return;
+      ns.iterations = (ns.iterations ?? 0) + 1;
       ns.status = "done";
+      epochs.set(node.id, (epochs.get(node.id) ?? 0) + 1);
       broadcast("run:state", { workflowId: wf.id, state });
     }));
   }
   if (!isRunLive(state)) return;
-  if (state.results[wf.nodes.find(n => n.type === "output")!.id]?.status !== "done") throw new Error("本次执行未到达 Output 节点；请检查分支连线");
+  // 没轮到的节点统一在收尾时标 skipped（老版本是在分层时随手标的）
+  for (const node of wf.nodes) {
+    if (state.results[node.id]?.status === "pending") state.results[node.id] = { status: "skipped" };
+  }
+  if (state.results[outputId]?.status !== "done") throw new Error("本次执行未到达 Output 节点；请检查分支连线");
   state.status = "done";
   state.currentStep = undefined;
   broadcast("run:state", { workflowId: wf.id, state });
@@ -1479,41 +1553,6 @@ function buildToolInfo(node: WorkflowNode, askEnabled: boolean): string {
   return parts.join("\n\n");
 }
 
-/** 拓扑分层：同一层内无相互依赖，可并行执行 */
-function topoLayers(nodes: WorkflowNode[], edges: WorkflowEdge[]): WorkflowNode[][] {
-  const nodeMap = new Map(nodes.map(n => [n.id, n]));
-  const deg = new Map(nodes.map(n => [n.id, 0]));
-  const adj = new Map(nodes.map(n => [n.id, [] as string[]]));
-  for (const e of edges) {
-    adj.get(e.source)?.push(e.target);
-    deg.set(e.target, (deg.get(e.target) ?? 0) + 1);
-  }
-
-  const layers: WorkflowNode[][] = [];
-  let remaining = new Set(nodes.map(n => n.id));
-
-  while (remaining.size > 0) {
-    // 找到所有入度为 0 的节点 → 本层
-    const layer: WorkflowNode[] = [];
-    const ready: string[] = [];
-    for (const id of remaining) {
-      if ((deg.get(id) ?? 0) === 0) ready.push(id);
-    }
-    if (ready.length === 0) throw new Error("工作流存在环路；请用 For 节点表达循环，不要把连线接回上游");
-    for (const id of ready) {
-      const n = nodeMap.get(id);
-      if (n) layer.push(n);
-      remaining.delete(id);
-      // 减少下游入度
-      for (const next of adj.get(id) ?? []) {
-        deg.set(next, (deg.get(next) ?? 1) - 1);
-      }
-    }
-    if (layer.length > 0) layers.push(layer);
-  }
-
-  return layers;
-}
 
 // ─── 启停 ──────────────────────────────────────────────────────────
 
