@@ -235,6 +235,52 @@ console.log("\n场景 2：SSE 收到审批请求 → HTTP 回答");
 	}
 }
 
+// ── 场景 3：会话级授权（always）───────────────────────────────
+console.log("\n场景 3：同一条规则连问两次，第一次回 always=true");
+{
+	const port = 18400 + (process.pid % 2000);
+	const { base, child } = await startServer(port, { FAKE_RPC_CONFIRM: "2" });
+	try {
+		const created = await createSession(base);
+		const sse = await subscribe(base, created.sessionId);
+
+		void fetch(`${base}/sessions/${created.sessionId}/prompt`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ text: "hi" }),
+		});
+
+		for (let i = 0; i < 200 && !sse.events.some((e) => e.type === "permission_request"); i += 1) await sleep(25);
+		const request = sse.events.find((e) => e.type === "permission_request");
+
+		await fetch(`${base}/sessions/${created.sessionId}/permission`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ requestId: request?.requestId, confirmed: true, always: true }),
+		});
+
+		for (let i = 0; i < 200 && !sse.events.some((e) => e.type === "turn_done"); i += 1) await sleep(25);
+
+		check("同一条规则只发了一条 permission_request", () => {
+			const count = sse.events.filter((e) => e.type === "permission_request").length;
+			if (count !== 1) throw new Error(`发了 ${count} 条`);
+		});
+		check("第二条是自动放行的（permission_result.auto = true）", () => {
+			const auto = sse.events.filter((e) => e.type === "permission_result" && e.auto === true);
+			if (auto.length !== 1) throw new Error(`auto 的 ${auto.length} 条`);
+			if (auto[0].rule !== "write-outside") throw new Error(`rule=${auto[0].rule}`);
+		});
+		check("turn 跑完了", () => {
+			if (!sse.events.some((e) => e.type === "turn_done")) throw new Error("turn 没结束");
+			if (!sse.events.some((e) => e.type === "tool_start")) throw new Error("工具没跑");
+		});
+
+		await sse.close();
+	} finally {
+		child.kill();
+	}
+}
+
 if (failed > 0) {
 	console.error(`\n❌ ${failed} 条没过`);
 	process.exit(1);

@@ -29,6 +29,12 @@ import { RpcClient } from "./rpc-client.js";
 /** 审批没人回话就等这么久，然后按拒绝回（别让引擎无限挂着）。 */
 const PERMISSION_TIMEOUT_MS = Number(process.env.LYU_PERMISSION_TIMEOUT_MS ?? 120_000);
 
+/** 从 confirm 的标题里取规则 id（`需要确认（write-outside）`）。取不到就是 null。 */
+function permissionRule(title) {
+	const match = /[（(]([a-z0-9][a-z0-9-]*)[）)]\s*$/.exec(String(title ?? ""));
+	return match ? match[1] : null;
+}
+
 /** 引擎事件 → 标准事件。不认识的原样丢掉（不过量转发）。 */
 function normalizeEngineEvent(record) {
 	switch (record.type) {
@@ -63,11 +69,15 @@ function normalizeEngineEvent(record) {
 			// 扩展（guard 等）向 UI 要输入。只有 confirm 是「要审批」的。
 			const requestId = String(record.id ?? "");
 			if (record.method === "confirm") {
+				const title = record.title ?? "需要确认";
 				return {
 					type: "permission_request",
 					requestId,
-					title: record.title ?? "需要确认",
+					title,
 					message: record.message ?? "",
+					// guard 把规则 id 写在标题里（`需要确认（write-outside）`）——
+					// 会话级授权靠它对上「同一条规则」
+					rule: permissionRule(title),
 					raw: record,
 				};
 			}
@@ -129,8 +139,10 @@ export class SessionRuntime extends EventEmitter {
 			busy: false,
 			/** 同一次 turn 里等待 turn_done 的回调 */
 			onSettled: null,
-			/** 还没回话的审批：requestId → { timer } */
+			/** 还没回话的审批：requestId → { timer, rule } */
 			pendingPermissions: new Map(),
+			/** 本次会话已经放行过的规则 id（allow_always） */
+			allowedRules: new Set(),
 		};
 
 		client.on("event", (record) => {
@@ -138,12 +150,28 @@ export class SessionRuntime extends EventEmitter {
 			if (!event) return;
 
 			if (event.type === "permission_request") {
+				// 这条规则本次会话已经放行过了：不打扰用户，直接回「同意」
+				if (event.rule && session.allowedRules.has(event.rule)) {
+					if (!client.closed) {
+						client.notify("extension_ui_response", { id: event.requestId, confirmed: true });
+					}
+					this.emit("event", {
+						sessionId: session.id,
+						type: "permission_result",
+						requestId: event.requestId,
+						confirmed: true,
+						timedOut: false,
+						auto: true,
+						rule: event.rule,
+					});
+					return;
+				}
 				// 先登记再发事件：消费者拿到事件就可以立刻回话。
 				const timer = setTimeout(() => {
 					this.#answerPermission(session, event.requestId, false, true);
 				}, PERMISSION_TIMEOUT_MS);
 				timer.unref?.();
-				session.pendingPermissions.set(event.requestId, { timer });
+				session.pendingPermissions.set(event.requestId, { timer, rule: event.rule });
 			} else if (event.type === "ui_unsupported") {
 				client.notify("extension_ui_response", { id: event.requestId, cancelled: true });
 				return;
@@ -247,12 +275,18 @@ export class SessionRuntime extends EventEmitter {
 
 	/**
 	 * 回答一条审批（两个传输层都调它）。
+	 * `always: true` 表示「本次会话都允许」：记住这条规则，之后同规则的请求直接放行。
 	 * @returns {boolean} 是否真有一条待审批（重复回答/超时后再答返回 false）
 	 */
-	respondPermission(sessionId, requestId, confirmed) {
+	respondPermission(sessionId, requestId, confirmed, { always = false } = {}) {
 		const session = this.sessions.get(sessionId);
 		if (!session) return false;
-		return this.#answerPermission(session, requestId, confirmed === true, false);
+		const pending = session.pendingPermissions.get(requestId);
+		const handled = this.#answerPermission(session, requestId, confirmed === true, false);
+		if (handled && confirmed === true && always && pending?.rule) {
+			session.allowedRules.add(pending.rule);
+		}
+		return handled;
 	}
 
 	#answerPermission(session, requestId, confirmed, timedOut) {
@@ -269,6 +303,7 @@ export class SessionRuntime extends EventEmitter {
 			requestId,
 			confirmed,
 			timedOut,
+			...(pending.rule ? { rule: pending.rule } : {}),
 		});
 		return true;
 	}

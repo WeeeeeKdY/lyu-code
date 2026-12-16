@@ -15,8 +15,8 @@
  *   POST   /sessions/:id/prompt     { text } → { accepted: true }
  *                                   （加 ?wait=1 则等这个 turn 结束，回 { stopReason }）
  *   POST   /sessions/:id/cancel     → { ok: true }
- *   POST   /sessions/:id/permission { requestId, confirmed } → { ok: true }
- *                                   （回答 SSE 里的 permission_request）
+ *   POST   /sessions/:id/permission { requestId, confirmed, always? } → { ok: true }
+ *                                   （回答 SSE 里的 permission_request；always=本次会话都允许）
  *   DELETE /sessions/:id            → { ok: true }
  *
  * 环境变量：
@@ -180,7 +180,9 @@ const server = createServer(async (req, res) => {
 			if (typeof body.requestId !== "string" || !body.requestId) {
 				return json(res, 400, { error: "缺 requestId" });
 			}
-			const handled = runtime.respondPermission(id, body.requestId, body.confirmed === true);
+			const handled = runtime.respondPermission(id, body.requestId, body.confirmed === true, {
+				always: body.always === true,
+			});
 			// 已经超时/已经被回答过：409，让调用方知道这一条没生效
 			return json(res, handled ? 200 : 409, handled ? { ok: true } : { error: "没有这条待审批" });
 		}

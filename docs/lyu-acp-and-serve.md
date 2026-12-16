@@ -79,11 +79,16 @@ lyu serve --port 8790 --host 127.0.0.1     # 默认 8790 / 127.0.0.1
 ```
 引擎 extension_ui_request(confirm)
   └─ SessionRuntime 归一化成 permission_request{requestId,title,message}
-       ├─ lyu acp  → ACP session/request_permission（allow_once / reject_once）
+       ├─ lyu acp  → ACP session/request_permission（allow_once / allow_always / reject_once）
        └─ lyu serve → SSE 的 permission_request 事件 + POST /sessions/:id/permission
              结果统一回到 SessionRuntime.respondPermission() → extension_ui_response
 ```
 
+- **会话级授权（`allow_always`）**：guard 把规则 id 写进 confirm 的标题（`需要确认（write-outside）`），
+  `session-runtime` 从标题里把 rule 抠出来。用户选「本次会话都允许」后，这条规则记在 `session.allowedRules`，
+  之后同规则的请求**不再打扰用户**，直接回同意并补一条 `permission_result{auto:true, rule}`。
+  HTTP 那边：`POST /sessions/:id/permission` 带 `{ requestId, confirmed: true, always: true }`。
+  只活在这个 session 里（换会话重来）；想永久豁免写 `guard.json` 的 `allow` 列表。
 - 没人回：`LYU_PERMISSION_TIMEOUT_MS`（默认 120s）后按**拒绝**回，并补一条 `permission_result{timedOut:true}`。
 - 客户端不支持/断开：按拒绝（权限问题一律 fail-closed）。
 - `select` / `input` / `editor` 这几类 UI 请求我们没法呈现 → 直接回 `cancelled`，不让扩展干等。
@@ -126,6 +131,5 @@ node test/session-load.e2e.mjs      # session/list + session/load 重放（含�
 
 ## 还没做的
 
-- 审批只有 `allow_once` / `reject_once` 两个选项：没有「这次会话都允许」的会话级授权。
 - `session/delete` / `session/set_title` / `session/resume` 没做（只做了 list 与 load）。
 - 沙箱：guard 是**规则匹配**（危险命令 + 敏感文件 + 可选写作用域），不是 OS 级沙箱。

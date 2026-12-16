@@ -145,9 +145,10 @@ export default function guardExtension(pi: any) {
 				};
 			}
 
-			// 交互模式：问用户
+			// 交互模式：问用户。规则 id 写在标题里：传输层（ACP / HTTP）靠它做
+			// 「本次会话都允许」（allow_always），不然下次同一规则又得再问一遍。
 			const approved = await ctx.ui.confirm(
-				"需要确认",
+				`需要确认（${verdict.rule}）`,
 				`${verdict.why}\n\n${summary}`,
 			);
 			audit({

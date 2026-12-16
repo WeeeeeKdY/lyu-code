@@ -136,7 +136,7 @@ console.log("\n场景 2：引擎要审批，客户端回「允许」");
 		const params = r.permissionRequests[0];
 		if (params.toolCall?.title !== "需要确认") throw new Error(`title=${params.toolCall?.title}`);
 		const kinds = params.options.map((o) => o.kind).join(",");
-		if (kinds !== "allow_once,reject_once") throw new Error(`options=${kinds}`);
+		if (kinds !== "allow_once,allow_always,reject_once") throw new Error(`options=${kinds}`);
 	});
 	check("允许后 turn 继续跑完：有文本、有工具、stopReason 正常", () => {
 		if (r.stopReason !== "end_turn") throw new Error(`stopReason=${r.stopReason}`);
@@ -184,6 +184,28 @@ console.log("\n场景 4：客户端不实现 session/request_permission");
 		const seen = lines.find((l) => l.type === "__fake_confirm");
 		if (seen?.confirmed !== false) throw new Error(`假引擎看到 confirmed=${seen?.confirmed}`);
 		if (r.stopReason !== "end_turn") throw new Error(`stopReason=${r.stopReason}`);
+	});
+}
+
+// ── 5. 会话级授权：同一条规则连着要两次，第一次就「本次会话都允许」──
+console.log("\n场景 5：同一条规则连着问两次，第一次就选「本次会话都允许」");
+{
+	const r = await runSession({
+		env: { FAKE_RPC_CONFIRM: "2" },
+		permission: () => ({ outcome: { outcome: "selected", optionId: "allow_always" } }),
+	});
+	check("只问了客户端一次（第二条自动放行）", () => {
+		if (r.permissionRequests.length !== 1) throw new Error(`问了 ${r.permissionRequests.length} 次`);
+	});
+	check("标题里的规则 id 带过去了", () => {
+		const title = r.permissionRequests[0]?.toolCall?.title;
+		if (title !== "需要确认（write-outside）") throw new Error(`title=${title}`);
+	});
+	check("两次都拿到了 confirmed=true", () => {
+		const lines = r.engineLog.trim().split("\n").map((l) => JSON.parse(l));
+		const answers = lines.filter((l) => l.type === "__fake_confirm");
+		if (answers.length !== 2) throw new Error(`假引擎只看到 ${answers.length} 次`);
+		if (answers.some((a) => a.confirmed !== true)) throw new Error(JSON.stringify(answers));
 	});
 }
 

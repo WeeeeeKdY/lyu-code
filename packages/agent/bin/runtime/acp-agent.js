@@ -208,6 +208,7 @@ export function createAcpAgent({ runtime, version }) {
 
 	const PERMISSION_OPTIONS = [
 		{ optionId: "allow", name: "允许", kind: "allow_once" },
+		{ optionId: "allow_always", name: "本次会话都允许", kind: "allow_always" },
 		{ optionId: "deny", name: "拒绝", kind: "reject_once" },
 	];
 
@@ -228,7 +229,9 @@ export function createAcpAgent({ runtime, version }) {
 				options: PERMISSION_OPTIONS,
 			});
 			const selected = result?.outcome?.outcome === "selected" ? result.outcome.optionId : undefined;
-			runtime.respondPermission(event.sessionId, event.requestId, selected === "allow");
+			runtime.respondPermission(event.sessionId, event.requestId, selected === "allow" || selected === "allow_always", {
+				always: selected === "allow_always",
+			});
 		} catch {
 			runtime.respondPermission(event.sessionId, event.requestId, false);
 		}

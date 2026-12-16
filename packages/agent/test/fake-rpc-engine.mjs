@@ -54,14 +54,20 @@ async function streamTurn(promptText) {
 	emit({ type: "turn_start" });
 	messages.push({ role: "user", content: [{ type: "text", text: promptText }] });
 
-	if (process.env.FAKE_RPC_CONFIRM === "1") {
-		const confirmed = await askConfirm("需要确认", "rm -rf /tmp/x 看起来危险");
-		log({ type: "__fake_confirm", confirmed });
-		if (!confirmed) {
-			// 被拒：不跑工具，直接收尾（guard 的语境里这也是「拦下来」）
-			emit({ type: "turn_end" });
-			emit({ type: "agent_settled", aborted: false });
-			return;
+	const confirmRuns = Number(process.env.FAKE_RPC_CONFIRM ?? 0);
+	if (confirmRuns > 0) {
+		// 2 次 = 同一条规则（标题里带 rule）连着要两次审批，测「本次会话都允许」
+		const runs = confirmRuns >= 2 ? 2 : 1;
+		const title = confirmRuns >= 2 ? "需要确认（write-outside）" : "需要确认";
+		for (let i = 0; i < runs; i += 1) {
+			const confirmed = await askConfirm(title, "rm -rf /tmp/x 看起来危险");
+			log({ type: "__fake_confirm", index: i, confirmed });
+			if (!confirmed) {
+				// 被拒：不跑工具，直接收尾（guard 的语境里这也是「拦下来」）
+				emit({ type: "turn_end" });
+				emit({ type: "agent_settled", aborted: false });
+				return;
+			}
 		}
 	}
 
