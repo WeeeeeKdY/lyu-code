@@ -8,6 +8,8 @@
  */
 
 import path from "node:path";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
@@ -35,7 +37,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const port = 19000 + (process.pid % 2000);
 const base = `http://127.0.0.1:${port}`;
 const child = spawn(process.execPath, [serveBin, "--port", String(port)], {
-	env: { ...process.env, LYU_SERVE_ENGINE: fakeEngine },
+	// 临时 agent 目录：别把 serve.json 写进真实的 ~/.lyu/agent
+	env: {
+		...process.env,
+		LYU_SERVE_ENGINE: fakeEngine,
+		LYU_CODING_AGENT_DIR: mkdtempSync(path.join(tmpdir(), "lyu-acp-serve-")),
+	},
 	stdio: ["ignore", "pipe", "pipe"],
 });
 child.stdout.on("data", (chunk) => process.stdout.write(chunk));

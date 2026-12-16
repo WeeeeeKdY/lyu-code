@@ -9,7 +9,14 @@
  */
 
 import path from "node:path";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -34,15 +41,22 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** 起一个 lyu-serve（端口按 pid+偏移，避免撞车），等到 /health 通。 */
 async function startServer(port, env = {}) {
 	const base = `http://127.0.0.1:${port}`;
+	// 每个场景一个临时 agent 目录：别把 serve.json 写进真实的 ~/.lyu/agent
+	const agentDir = env.LYU_CODING_AGENT_DIR ?? mkdtempSync(path.join(tmpdir(), "lyu-serve-agent-"));
 	const child = spawn(process.execPath, [serveBin, "--port", String(port)], {
-		env: { ...process.env, LYU_SERVE_ENGINE: fakeEngine, ...env },
+		env: {
+			...process.env,
+			LYU_SERVE_ENGINE: fakeEngine,
+			LYU_CODING_AGENT_DIR: agentDir,
+			...env,
+		},
 		stdio: ["ignore", "pipe", "pipe"],
 	});
 	child.stdout.on("data", (chunk) => process.stdout.write(chunk));
 	child.stderr.on("data", (chunk) => process.stderr.write(chunk));
 	for (let i = 0; i < 100; i += 1) {
 		try {
-			if ((await fetch(`${base}/health`)).ok) return { base, child };
+			if ((await fetch(`${base}/health`)).ok) return { base, child, agentDir };
 		} catch {
 			/* 还没起来 */
 		}
@@ -93,11 +107,18 @@ async function createSession(base, body = { cwd: here }) {
 console.log("场景 1：普通 turn");
 {
 	const port = 18000 + (process.pid % 2000);
-	const { base, child } = await startServer(port);
+	const { base, child, agentDir } = await startServer(port);
 	try {
 		const health = await (await fetch(`${base}/health`)).json();
 		check("/health", () => {
 			if (health.ok !== true) throw new Error(JSON.stringify(health));
+		});
+
+		const serveInfo = JSON.parse(readFileSync(path.join(agentDir, "serve.json"), "utf-8"));
+		check("起来后写了 <agentDir>/serve.json（带端口 / ACP 地址 / pid）", () => {
+			if (serveInfo.port !== port) throw new Error(`port=${serveInfo.port}`);
+			if (serveInfo.pid !== child.pid) throw new Error(`pid=${serveInfo.pid} 应为 ${child.pid}`);
+			if (serveInfo.acpUrl !== `ws://127.0.0.1:${port}/acp`) throw new Error(`acpUrl=${serveInfo.acpUrl}`);
 		});
 
 		const listed = await (await fetch(`${base}/sessions`)).json();

@@ -29,8 +29,13 @@
  * 环境变量：
  *   LYU_SERVE_PORT   监听端口（默认 8790）
  *   LYU_SERVE_HOST   监听地址（默认 127.0.0.1；要开放出去得自己设）
+ *
+ * 发现：起来之后往 `<agentDir>/serve.json` 写一份 `{ pid, host, port, url, acpUrl }`
+ * —— 客户端（desktop 的 ACP provider 插件、以后的 `lyu attach`）读它就知道本机有没有在跑的
+ * serve。pid 还活着才算数（陈旧文件忽略）；退出时删掉，只删自己那份。
  */
 
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -38,6 +43,7 @@ import { fileURLToPath } from "node:url";
 import { createNodeHttpHandler, createNodeWebSocketUpgradeHandler } from "@agentclientprotocol/sdk/experimental/node";
 import { AcpServer } from "@agentclientprotocol/sdk/experimental/server";
 import { WebSocketServer } from "ws";
+import { getAgentDir } from "../dist/config.js";
 import { createAcpAgent } from "./runtime/acp-agent.js";
 import { activeLock, describeLock } from "./runtime/session-lock.js";
 import { appendSessionInfo, deleteSession, findSession, listSessions } from "./runtime/session-store.js";
@@ -288,6 +294,55 @@ server.on("upgrade", (req, socket, head) => {
 	handleAcpUpgrade(req, socket, head);
 });
 
+/** 发现文件：<agentDir>/serve.json —— 别的进程靠它找到这个 serve（和 workflow-server.json 一个路数）。 */
+const serveInfoPath = join(getAgentDir(), "serve.json");
+
+function writeServeInfo(actualPort) {
+	try {
+		mkdirSync(dirname(serveInfoPath), { recursive: true, mode: 0o700 });
+		writeFileSync(
+			serveInfoPath,
+			JSON.stringify({
+				pid: process.pid,
+				host,
+				port: actualPort,
+				url: `http://${host}:${actualPort}`,
+				acpUrl: `ws://${host}:${actualPort}/acp`,
+				startedAt: new Date().toISOString(),
+				version: pkg.version,
+			}),
+			{ mode: 0o600 },
+		);
+	} catch (error) {
+		// 写不出发现文件不该拦着服务跑，但要说一声（否则客户端找不到还以为没起）
+		console.error(`[lyu serve] 写 ${serveInfoPath} 失败：${error instanceof Error ? error.message : String(error)}`);
+	}
+}
+
+function removeServeInfo() {
+	try {
+		const current = JSON.parse(readFileSync(serveInfoPath, "utf-8"));
+		// 只删自己那份：后来的 serve 可能已经接管了这个文件
+		if (current?.pid !== process.pid) return;
+		rmSync(serveInfoPath, { force: true });
+	} catch {
+		/* 没文件就算了 */
+	}
+}
+
 server.listen(port, host, () => {
-	console.log(`[lyu serve] http://${host}:${port}  （REST+SSE，ACP: /acp 与 ws://${host}:${port}/acp）`);
+	const address = server.address();
+	const actualPort = typeof address === "object" && address ? address.port : port;
+	writeServeInfo(actualPort);
+	console.log(
+		`[lyu serve] http://${host}:${actualPort}  （REST+SSE，ACP: /acp 与 ws://${host}:${actualPort}/acp）`,
+	);
 });
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+	process.on(signal, () => {
+		removeServeInfo();
+		process.exit(0);
+	});
+}
+process.on("exit", () => removeServeInfo());

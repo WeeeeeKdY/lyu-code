@@ -182,6 +182,9 @@ export function createAcpAgent({ runtime, version }) {
 	async function attachExistingSession(sessionId, cwd) {
 		const found = findSession(sessionId);
 		if (!found) throw RequestError.sessionNotFound(sessionId);
+		// 这个会话已经在这个进程里跑着了（比如别的连接 load 过）：直接复用。
+		// 再 createSession 一次会在同一个 runtime 里起第二个引擎子进程写同一份文件。
+		if (runtime.hasSession(sessionId)) return { found, sessionId };
 		// 引擎没有锁：已经在别处跑着的会话不能再开一个写者
 		const holder = activeLock(found.path);
 		if (holder && holder.pid !== process.pid) throw busyError(sessionId, holder);

@@ -234,6 +234,25 @@ try {
 			if (!updates.every((u) => u.sessionId === SESSION_ID)) throw new Error("sessionId 对不上");
 		});
 
+		// 同一个会话再 load 一次：应该复用已经在跑的引擎，而不是起第二个写者
+		const countEngines = () =>
+			readFileSync(logFile, "utf8")
+				.trim()
+				.split("\n")
+				.filter((line) => JSON.parse(line).type === "__fake_argv").length;
+		const enginesBefore = countEngines();
+		updates.length = 0;
+		await ctx.request(methods.agent.session.load, {
+			sessionId: SESSION_ID,
+			cwd: PROJECT_CWD,
+			mcpServers: [],
+		});
+		check("重复 session/load 复用已加载的会话（不起第二个引擎）", () => {
+			if (countEngines() !== enginesBefore) {
+				throw new Error(`引擎数 ${enginesBefore} → ${countEngines()}`);
+			}
+		});
+
 		// resume：接管旧会话但不重放历史
 		updates.length = 0;
 		await ctx.request(methods.agent.session.resume, {
