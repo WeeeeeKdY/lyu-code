@@ -1,0 +1,284 @@
+/**
+ * 会话发现 + 会话间对话。
+ *
+ * 引擎里的 agent 是看不见别的会话的（每个会话一个 jsonl，互不相通）。这里开三个口子：
+ *
+ *   list_sessions   本机会话清单（id / cwd / 标题 / 最近活动 / 有没有在跑）
+ *   read_session    读另一个会话最近几条对话
+ *   ask_session     同步问另一个会话一句话（续写它的上下文），把回答拿回来
+ *
+ * 几个约束（都是有理由的）：
+ *   - **不自动注入**：会话清单不进上下文，模型要用才调（省 token；也避免「别人的会话」污染当前对话）
+ *   - **被占用的会话不能问**：对方正在另一个进程里跑（有活着的 `.lock`）就拒 —— 引擎没有锁，两个写者会把上下文写岔
+ *   - **默认只允许同 cwd**：跨目录要人点头（`ctx.ui.confirm` → ACP/HTTP 会弹审批），
+ *     或显式设 `PI_SESSION_ASK_CROSS_CWD=1`
+ *   - **嵌套层数上限**：A 问 B、B 问 A 会转圈，`PI_SESSION_ASK_DEPTH` 到 2 就停
+ */
+
+import { resolve } from "node:path";
+import { Type } from "typebox";
+import { askDepth, askSession, MAX_ASK_DEPTH } from "../src/sessions/ask.ts";
+import { decideAsk } from "../src/sessions/policy.ts";
+import { findLocalSession, listLocalSessions, readRecentMessages, type SessionSummary } from "../src/sessions/scan.ts";
+
+const SHORT_ID = 8;
+
+function shortId(id: string): string {
+	return id.slice(0, SHORT_ID);
+}
+
+/** 支持 8 位短 id 前缀：exact 找不到就按前缀匹配（不唯一就不猜）。 */
+function resolveSession(idOrPrefix: string): { session?: SessionSummary; problem?: string } {
+	const query = idOrPrefix.trim();
+	if (!query) return { problem: "没给 session_id。" };
+	const exact = findLocalSession(query);
+	if (exact) return { session: exact };
+	if (query.length < 6) return { problem: `找不到会话 ${query}（短 id 至少给 6 位）。` };
+	const matches = listLocalSessions().filter((s) => s.sessionId.startsWith(query));
+	if (matches.length === 1) return { session: matches[0] };
+	if (matches.length === 0) return { problem: `找不到会话 ${query}。` };
+	return { problem: `短 id ${query} 匹配到 ${matches.length} 个会话，给长一点。` };
+}
+
+function describe(session: SessionSummary, ownCwd: string): string {
+	const live = session.lockedBy ? `运行中(pid ${session.lockedBy})` : "空闲";
+	const same = resolve(session.cwd || "") === resolve(ownCwd) ? "" : "  [跨目录]";
+	const title = session.title ? `  ${session.title}` : "";
+	return `${shortId(session.sessionId)}  ${session.updatedAt.slice(0, 16).replace("T", " ")}  ${live.padEnd(8)}  ${session.cwd}${same}${title}`;
+}
+
+function clip(text: string, max: number): string {
+	return text.length > max ? `${text.slice(0, max)}…（已截断）` : text;
+}
+
+export default function sessionsExtension(pi: any) {
+	pi.registerTool({
+		name: "list_sessions",
+		label: "列本机会话",
+		description:
+			"列出这台机器上的其他会话（session id / 工作目录 / 标题 / 最近活动时间 / 是否正在运行）。当用户提到「另一个会话」「上次那个窗口」「别的项目里的会话」，或你想确认有没有别的会话在做这件事时用。只看清单不会读内容 —— 要内容用 read_session。",
+		promptSnippet: "list_sessions: 列出本机其他会话（用户提到别的会话/窗口时用）",
+		parameters: Type.Object({
+			cwd: Type.Optional(Type.String({ description: "只看这个目录的会话" })),
+			limit: Type.Optional(Type.Number({ description: "最多几条，默认 15，上限 50" })),
+			live_only: Type.Optional(Type.Boolean({ description: "只看正在运行的会话" })),
+		}),
+		async execute(
+			_toolCallId: string,
+			params: { cwd?: string; limit?: number; live_only?: boolean },
+			ctx?: any,
+		) {
+			try {
+				const ownCwd = String(ctx?.cwd ?? process.cwd());
+				const limit = Math.min(Math.max(Math.round(Number(params?.limit ?? 15) || 15), 1), 50);
+				let sessions = listLocalSessions({ cwd: params?.cwd, limit: 0 });
+				if (params?.live_only) sessions = sessions.filter((s) => s.lockedBy !== undefined);
+				const ownId = ctx?.sessionManager?.getSessionId?.();
+				if (ownId) sessions = sessions.filter((s) => s.sessionId !== ownId);
+				const total = sessions.length;
+				sessions = sessions.slice(0, limit);
+
+				if (total === 0) {
+					return {
+						content: [{ type: "text", text: "没有找到别的会话。" }],
+						details: { count: 0 },
+					};
+				}
+				const lines = [
+					`本机 ${total} 个其他会话${total > sessions.length ? `（只列最近 ${sessions.length} 个）` : ""}：`,
+					...sessions.map((s) => describe(s, ownCwd)),
+					"",
+					"要看某个会话的内容用 read_session；要问它一句用 ask_session。",
+				];
+				return {
+					content: [{ type: "text", text: lines.join("\n") }],
+					details: {
+						count: total,
+						sessions: sessions.map((s) => ({
+							sessionId: s.sessionId,
+							cwd: s.cwd,
+							title: s.title ?? null,
+							updatedAt: s.updatedAt,
+							live: s.lockedBy !== undefined,
+						})),
+					},
+				};
+			} catch (error) {
+				return {
+					content: [{ type: "text", text: `列会话出错：${error instanceof Error ? error.message : String(error)}` }],
+					isError: true,
+				};
+			}
+		},
+	});
+
+	pi.registerTool({
+		name: "read_session",
+		label: "读另一个会话",
+		description:
+			"读另一个会话最近的对话（user / assistant 的文字）。用来看「那边聊到哪了」。需要 session_id（先从 list_sessions 拿）。只读，不改对方任何状态。",
+		promptSnippet: "read_session: 读另一个会话最近几条对话",
+		parameters: Type.Object({
+			session_id: Type.String({ description: "会话 id（list_sessions 给的，短 id 也行）" }),
+			limit: Type.Optional(Type.Number({ description: "看最后几条，默认 6，上限 20" })),
+		}),
+		async execute(_toolCallId: string, params: { session_id: string; limit?: number }) {
+			try {
+				const { session, problem } = resolveSession(String(params?.session_id ?? ""));
+				if (!session) {
+					return { content: [{ type: "text", text: problem ?? "找不到会话。" }], isError: true };
+				}
+				const limit = Math.min(Math.max(Math.round(Number(params?.limit ?? 6) || 6), 1), 20);
+				const lines = readRecentMessages(session.path, limit);
+				const header = [
+					`会话 ${shortId(session.sessionId)}`,
+					session.title ? `标题：${session.title}` : "",
+					`目录：${session.cwd}`,
+					`最近活动：${session.updatedAt.slice(0, 19).replace("T", " ")}`,
+					session.lockedBy ? `状态：运行中（pid ${session.lockedBy}）` : "状态：空闲",
+				]
+					.filter(Boolean);
+				const body = lines.length
+					? lines.map((line) => `${line.role === "user" ? "用户" : "助手"}：${clip(line.text, 600)}`)
+					: ["（没有可读的对话内容）"];
+				return {
+					content: [{ type: "text", text: [...header, "", ...body].join("\n") }],
+					details: { sessionId: session.sessionId, count: lines.length },
+				};
+			} catch (error) {
+				return {
+					content: [{ type: "text", text: `读会话出错：${error instanceof Error ? error.message : String(error)}` }],
+					isError: true,
+				};
+			}
+		},
+	});
+
+	pi.registerTool({
+		name: "ask_session",
+		label: "问另一个会话",
+		description:
+			"把一句话发给另一个会话（续写它的上下文，它看得见自己之前聊过什么），等它答完把回答拿回来。同步、会阻塞几十秒。适合：这件事另一个会话更清楚（它做过、它有余上下文），而你不该把它的历史整个读进来。对方的会话正在运行时不能问（会拒）。",
+		promptSnippet: "ask_session: 同步问另一个会话一句话并拿回回答",
+		parameters: Type.Object({
+			session_id: Type.String({ description: "对方的会话 id（list_sessions 给的，短 id 也行）" }),
+			message: Type.String({ description: "要问的话。对方看不到当前会话，背景要写清" }),
+			timeout_seconds: Type.Optional(
+				Type.Number({ description: "最多等多久，默认 300 秒，上限 900" }),
+			),
+		}),
+		async execute(
+			_toolCallId: string,
+			params: { session_id: string; message: string; timeout_seconds?: number },
+			ctx?: any,
+		) {
+			try {
+				const message = String(params?.message ?? "").trim();
+				if (!message) {
+					return { content: [{ type: "text", text: "没给要问的话。" }], isError: true };
+				}
+				const ownId = ctx?.sessionManager?.getSessionId?.();
+				const { session, problem } = resolveSession(String(params?.session_id ?? ""));
+				if (!session) {
+					return { content: [{ type: "text", text: problem ?? "找不到会话。" }], isError: true };
+				}
+				if (ownId && session.sessionId === ownId) {
+					return { content: [{ type: "text", text: "那就是本会话自己 —— 直接想/直接做就行。" }], isError: true };
+				}
+
+				const ownCwd = String(ctx?.cwd ?? process.cwd());
+				const decision = decideAsk({
+					ownSessionId: ownId,
+					ownCwd,
+					target: session,
+					depth: askDepth(),
+					maxDepth: MAX_ASK_DEPTH,
+					crossCwdAllowed: process.env.PI_SESSION_ASK_CROSS_CWD === "1",
+					pid: process.pid,
+				});
+				if ("reject" in decision) {
+					return { content: [{ type: "text", text: decision.reject }], isError: true };
+				}
+				if ("needsConfirm" in decision) {
+					// 跨目录：要人点头（ACP / HTTP 下这会走审批通道，标题带规则 id 好做「本次会话都允许」）
+					const canAsk = ctx?.hasUI && typeof ctx.ui?.confirm === "function";
+					if (!canAsk) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: `${decision.needsConfirm} 默认只允许同目录 —— 要么让用户把 PI_SESSION_ASK_CROSS_CWD=1 打开，要么让用户自己问。`,
+								},
+							],
+							isError: true,
+						};
+					}
+					const approved = await ctx.ui.confirm(
+						"需要确认（ask-session-cross-cwd）",
+						`${decision.needsConfirm}\n\n${clip(message, 300)}`,
+					);
+					if (!approved) {
+						return { content: [{ type: "text", text: "用户拒绝跨目录提问。" }], isError: true };
+					}
+				}
+
+				const seconds = Math.min(Math.max(Number(params?.timeout_seconds) || 300, 10), 900);
+				const result = await askSession({
+					sessionFile: session.path,
+					message,
+					cwd: session.cwd || ownCwd,
+					timeoutMs: seconds * 1000,
+				});
+
+				const header = [
+					`会话 ${shortId(session.sessionId)} ${result.ok ? "已回答" : "没有答上"}`,
+					`耗时 ${(result.durationMs / 1000).toFixed(1)}s`,
+					result.error ? `错误：${result.error}` : "",
+				]
+					.filter(Boolean)
+					.join(" · ");
+
+				return {
+					content: [
+						{ type: "text", text: `${header}\n\n${clip(result.text || "（没有输出）", 4000)}` },
+					],
+					isError: !result.ok,
+					details: { sessionId: session.sessionId, durationMs: result.durationMs, ok: result.ok },
+				};
+			} catch (error) {
+				return {
+					content: [{ type: "text", text: `问会话出错：${error instanceof Error ? error.message : String(error)}` }],
+					isError: true,
+				};
+			}
+		},
+	});
+
+	pi.registerCommand("sessions", {
+		description: "列本机会话：/sessions",
+		async handler(_args: string, ctx: any) {
+			const emit = (text: string): void => {
+				const ui = ctx?.ui;
+				if (typeof ui?.notify === "function") ui.notify(text);
+				else if (typeof ui?.print === "function") ui.print(text);
+				else console.log(text);
+			};
+			try {
+				const ownCwd = String(ctx?.cwd ?? process.cwd());
+				const ownId = ctx?.sessionManager?.getSessionId?.();
+				const sessions = listLocalSessions().filter((s) => s.sessionId !== ownId);
+				if (sessions.length === 0) {
+					emit("没有找到别的会话。");
+					return;
+				}
+				emit(
+					[`本机 ${sessions.length} 个其他会话：`, ...sessions.slice(0, 20).map((s) => describe(s, ownCwd))].join(
+						"\n",
+					),
+				);
+			} catch (error) {
+				emit(`列会话出错：${error instanceof Error ? error.message : String(error)}`);
+			}
+		},
+	});
+}

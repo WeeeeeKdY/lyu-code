@@ -1,0 +1,146 @@
+/**
+ * sessions 扩展本体测试（假 pi 注册，不启引擎）。
+ *
+ * 这一份只在装了 typebox 的地方跑（engine host 提供 typebox，
+ * extensions-pi 的 node_modules 里有）—— 所以不放进 tests/sessions.test.ts。
+ *
+ *   bun tests/sessions-extension.test.ts
+ */
+
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { resetAgentDirCache } from "../src/agent-dir.ts";
+import sessionsExtension from "../extensions/sessions.ts";
+
+let failed = 0;
+function check(name: string, fn: () => void): void {
+	try {
+		fn();
+		console.log(`  ✓ ${name}`);
+	} catch (error) {
+		failed += 1;
+		console.error(`  ✗ ${name}\n      ${error instanceof Error ? error.message : String(error)}`);
+	}
+}
+
+const ENV_KEY = "LYU_CODING_AGENT_DIR";
+const agentRoot = mkdtempSync(join(tmpdir(), "lux-sessions-ext-"));
+const projA = "/tmp/proj-a";
+const projB = "/tmp/proj-b";
+const sidA = "01a27aaa-1111-2222-3333-444455556666";
+const sidB = "01a27bbb-1111-2222-3333-444455556667";
+
+function writeSession(cwd: string, id: string, text: string): string {
+	const dir = join(agentRoot, "sessions", `--${cwd.replace(/^\//, "").replace(/[/:]/g, "-")}--`);
+	mkdirSync(dir, { recursive: true });
+	const path = join(dir, `2026-12-17T01-02-03-000Z_${id}.jsonl`);
+	writeFileSync(
+		path,
+		[
+			JSON.stringify({ type: "session", version: 3, id, timestamp: "2026-12-17T01:02:03.000Z", cwd }),
+			JSON.stringify({ type: "message", id: "m0", parentId: null, message: { role: "user", content: [{ type: "text", text }] } }),
+		].join("\n") + "\n",
+	);
+	return path;
+}
+
+const originalEnv = process.env[ENV_KEY];
+process.env[ENV_KEY] = agentRoot;
+resetAgentDirCache();
+const fileA = writeSession(projA, sidA, "A 的第一句");
+writeSession(projB, sidB, "B 的第一句");
+
+const tools = new Map<string, any>();
+const commands = new Map<string, any>();
+sessionsExtension({
+	registerTool: (def: any) => tools.set(def.name, def),
+	registerCommand: (name: string, def: any) => commands.set(name, def),
+});
+
+try {
+	check("注册了三个工具 + /sessions 命令", () => {
+		assert.deepEqual([...tools.keys()].sort(), ["ask_session", "list_sessions", "read_session"]);
+		assert.equal(commands.has("sessions"), true);
+	});
+
+	const ctx = { cwd: projA, hasUI: false };
+
+	const listed = await tools.get("list_sessions").execute("t1", {}, ctx);
+	check("list_sessions 列出其他会话并标出跨目录", () => {
+		assert.match(listed.content[0].text, /本机 2 个其他会话/);
+		assert.ok(listed.content[0].text.includes("跨目录"));
+	});
+
+	const read = await tools.get("read_session").execute("t2", { session_id: sidA.slice(0, 8) }, ctx);
+	check("read_session 支持短 id", () => {
+		assert.equal(read.isError, undefined);
+		assert.equal(read.details.sessionId, sidA);
+		assert.match(read.content[0].text, /A 的第一句/);
+	});
+
+	const selfAsk = await tools.get("ask_session").execute(
+		"t3",
+		{ session_id: sidA, message: "在吗" },
+		{ ...ctx, sessionManager: { getSessionId: () => sidA } },
+	);
+	check("ask_session 拒绝问自己", () => {
+		assert.equal(selfAsk.isError, true);
+	});
+
+	const crossAsk = await tools.get("ask_session").execute("t4", { session_id: sidB, message: "在吗" }, ctx);
+	check("ask_session 跨 cwd 且无 UI → 拒绝", () => {
+		assert.equal(crossAsk.isError, true);
+		assert.match(crossAsk.content[0].text, /另一个目录/);
+	});
+
+	// 用 pid 1 模拟「另一个活着的进程占着」（自己的 pid 不算占用）
+	writeFileSync(`${fileA}.lock`, JSON.stringify({ pid: 1 }));
+	const busyAsk = await tools.get("ask_session").execute("t5", { session_id: sidA, message: "在吗" }, ctx);
+	rmSync(`${fileA}.lock`, { force: true });
+	check("ask_session 对方被占用 → 拒绝", () => {
+		assert.equal(busyAsk.isError, true);
+		assert.match(busyAsk.content[0].text, /正在另一个进程里跑/);
+	});
+
+	let confirmTitle = "";
+	const deniedCross = await tools.get("ask_session").execute(
+		"t6",
+		{ session_id: sidB, message: "在吗" },
+		{
+			cwd: projA,
+			hasUI: true,
+			ui: {
+				confirm: async (title: string) => {
+					confirmTitle = title;
+					return false;
+				},
+			},
+		},
+	);
+	check("跨 cwd 有 UI：确认标题带规则 id，用户拒了就不问", () => {
+		assert.equal(deniedCross.isError, true);
+		assert.match(deniedCross.content[0].text, /用户拒绝跨目录提问/);
+		assert.match(confirmTitle, /ask-session-cross-cwd/);
+	});
+
+	process.env.PI_SESSION_ASK_DEPTH = "2";
+	const tooDeep = await tools.get("ask_session").execute("t7", { session_id: sidA, message: "在吗" }, ctx);
+	delete process.env.PI_SESSION_ASK_DEPTH;
+	check("ask_session 嵌套到上限 → 拒绝", () => {
+		assert.equal(tooDeep.isError, true);
+		assert.match(tooDeep.content[0].text, /嵌套/);
+	});
+} finally {
+	if (originalEnv === undefined) delete process.env[ENV_KEY];
+	else process.env[ENV_KEY] = originalEnv;
+	resetAgentDirCache();
+	rmSync(agentRoot, { recursive: true, force: true });
+}
+
+if (failed > 0) {
+	console.error(`\n❌ ${failed} 条没过`);
+	process.exit(1);
+}
+console.log("\n✅ sessions 扩展全部通过");

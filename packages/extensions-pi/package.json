@@ -13,7 +13,8 @@
 			"extensions/render-ui.ts",
 			"extensions/subagent.ts",
 			"extensions/todo.ts",
-			"extensions/trace-recorder.ts"
+			"extensions/trace-recorder.ts",
+			"extensions/sessions.ts"
 		],
 		"skills": [
 			"skills/openui-lang"
