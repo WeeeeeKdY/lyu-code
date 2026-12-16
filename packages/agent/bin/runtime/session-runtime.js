@@ -1,0 +1,175 @@
+/**
+ * SessionRuntime —— ACP 和 HTTP/SSE 共用的那一层。
+ *
+ * 一个 session 一条写者链：**同一 session 的 prompt 串行执行**。
+ * 为什么必须串行：引擎的会话文件是 append-only 的树，同一时刻两个 prompt 并发写会把
+ * 上下文写岔（paseo 那边也是这么约束的：一个持久化 thread 只能有一个写者）。
+ * 后面来了就在队列里等，不并发。
+ *
+ * 对外只发**标准事件**（和 ACP 无关，两个传输层都消费它）：
+ *   text_delta        { text }
+ *   thinking_delta    { text }
+ *   tool_start        { id, name, args }
+ *   tool_end          { id, name, isError, durationMs, output }
+ *   permission_request{ requestId, kind, ... }（扩展的 UI 请求，权限用；先透传）
+ *   turn_done         { stopReason }
+ *   stderr            { text }（调试用）
+ */
+
+import { EventEmitter } from "node:events";
+import { randomUUID } from "node:crypto";
+import { RpcClient } from "./rpc-client.js";
+
+/** 引擎事件 → 标准事件。不认识的原样丢掉（不过量转发）。 */
+function normalizeEngineEvent(record) {
+	switch (record.type) {
+		case "message_update": {
+			const inner = record.assistantMessageEvent;
+			if (!inner) return null;
+			if (inner.type === "text_delta" && typeof inner.delta === "string") {
+				return { type: "text_delta", text: inner.delta };
+			}
+			if (inner.type === "thinking_delta" && typeof inner.delta === "string") {
+				return { type: "thinking_delta", text: inner.delta };
+			}
+			return null;
+		}
+		case "tool_execution_start":
+			return {
+				type: "tool_start",
+				id: String(record.toolCallId ?? ""),
+				name: String(record.toolName ?? ""),
+				args: record.args ?? null,
+			};
+		case "tool_execution_end":
+			return {
+				type: "tool_end",
+				id: String(record.toolCallId ?? ""),
+				name: String(record.toolName ?? ""),
+				isError: record.isError === true,
+				durationMs: record.durationMs,
+				output: record.result ?? null,
+			};
+		case "extension_ui_request":
+			// 扩展（guard 等）向 UI 要输入：权限确认走这里。
+			return { type: "permission_request", raw: record };
+		case "agent_settled":
+			return { type: "turn_done", stopReason: record.aborted ? "cancelled" : "end_turn" };
+		default:
+			return null;
+	}
+}
+
+export class SessionRuntime extends EventEmitter {
+	/**
+	 * @param {object} options
+	 * @param {string} options.entry 引擎入口（`bin/lyu.js`）
+	 * @param {string[]} [options.baseArgs] 每个 session 都带的引擎参数
+	 */
+	constructor({ entry, baseArgs = [] }) {
+		super();
+		this.entry = entry;
+		this.baseArgs = baseArgs;
+		/** @type {Map<string, Session>} */
+		this.sessions = new Map();
+	}
+
+	/**
+	 * 开一个 session（= 起一个 `lyu --mode rpc` 子进程）。
+	 * @param {{ cwd: string, model?: string, extraArgs?: string[] }} options
+	 */
+	createSession({ cwd, model, extraArgs = [] }) {
+		const sessionId = randomUUID();
+		const args = [...this.baseArgs, ...(model ? ["--model", model] : []), ...extraArgs];
+		const client = new RpcClient({ entry: this.entry, args, cwd });
+
+		const session = {
+			id: sessionId,
+			cwd,
+			client,
+			/** 单写者链：下一个 prompt 等上一个结束 */
+			chain: Promise.resolve(),
+			busy: false,
+			/** 同一次 turn 里等待 turn_done 的回调 */
+			onSettled: null,
+		};
+
+		client.on("event", (record) => {
+			const event = normalizeEngineEvent(record);
+			if (!event) return;
+			if (event.type === "turn_done") {
+				const settle = session.onSettled;
+				session.onSettled = null;
+				session.busy = false;
+				settle?.(event.stopReason);
+			}
+			this.emit("event", { sessionId, ...event });
+		});
+		client.on("stderr", (text) => this.emit("event", { sessionId, type: "stderr", text }));
+		client.on("exit", ({ code, signal }) => {
+			const settle = session.onSettled;
+			session.onSettled = null;
+			settle?.(signal ? "cancelled" : "end_turn");
+			this.sessions.delete(sessionId);
+			this.emit("event", { sessionId, type: "turn_done", stopReason: signal ? "cancelled" : "end_turn" });
+			this.emit("exit", { sessionId, code, signal });
+		});
+
+		this.sessions.set(sessionId, session);
+		return { sessionId, cwd };
+	}
+
+	/**
+	 * 发一个 prompt。**排队**：同一 session 串行。
+	 * @returns {Promise<string>} stopReason（"end_turn" | "cancelled"）
+	 */
+	prompt(sessionId, text) {
+		const session = this.sessions.get(sessionId);
+		if (!session) return Promise.reject(new Error(`没有这个会话：${sessionId}`));
+
+		const run = async () => {
+			session.busy = true;
+			const settled = new Promise((resolve) => {
+				session.onSettled = resolve;
+			});
+			try {
+				await session.client.request("prompt", { message: text });
+			} catch (error) {
+				session.onSettled = null;
+				session.busy = false;
+				throw error;
+			}
+			return settled;
+		};
+
+		// 把这一步接到链尾：前面的跑完才轮到它
+		const result = session.chain.then(run, run);
+		session.chain = result.then(
+			() => undefined,
+			() => undefined,
+		);
+		return result;
+	}
+
+	/** 中止当前 turn（ACP 的 session/cancel）。 */
+	async cancel(sessionId) {
+		const session = this.sessions.get(sessionId);
+		if (!session) return;
+		try {
+			await session.client.request("abort", {});
+		} catch {
+			// 引擎已经在收尾时 abort 会失败，忽略——settled 会照常到
+		}
+	}
+
+	disposeSession(sessionId) {
+		const session = this.sessions.get(sessionId);
+		if (!session) return;
+		this.sessions.delete(sessionId);
+		session.client.close();
+	}
+
+	dispose() {
+		for (const id of [...this.sessions.keys()]) this.disposeSession(id);
+	}
+}

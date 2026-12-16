@@ -1,0 +1,159 @@
+#!/usr/bin/env node
+/**
+ * `lyu serve` —— HTTP + SSE 入口，给 Web / Desktop 前端直连。
+ *
+ * 和 `lyu acp` 共用同一个 SessionRuntime（单写者串行队列 + 标准事件流），
+ * 区别只是传输：那边是 stdio JSON-RPC，这边是 REST + SSE。
+ *
+ * 端点：
+ *   GET    /health                  → { ok: true }
+ *   POST   /sessions                { cwd, model? } → { sessionId }
+ *   GET    /sessions/:id/events     → SSE（text/event-stream），每条事件一行 data
+ *   POST   /sessions/:id/prompt     { text } → { accepted: true }
+ *                                   （加 ?wait=1 则等这个 turn 结束，回 { stopReason }）
+ *   POST   /sessions/:id/cancel     → { ok: true }
+ *   DELETE /sessions/:id            → { ok: true }
+ *
+ * 环境变量：
+ *   LYU_SERVE_PORT   监听端口（默认 8790）
+ *   LYU_SERVE_HOST   监听地址（默认 127.0.0.1；要开放出去得自己设）
+ */
+
+import { createServer } from "node:http";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { SessionRuntime } from "./runtime/session-runtime.js";
+
+const here = dirname(fileURLToPath(import.meta.url));
+
+function argValue(flag) {
+	const index = process.argv.indexOf(flag);
+	return index >= 0 ? process.argv[index + 1] : undefined;
+}
+
+const port = Number(argValue("--port") ?? process.env.LYU_SERVE_PORT ?? 8790);
+const host = argValue("--host") ?? process.env.LYU_SERVE_HOST ?? "127.0.0.1";
+
+/** 去掉 --port/--host 及其值，剩下的原样传给引擎。 */
+function engineArgs(argv) {
+	const out = [];
+	for (let i = 0; i < argv.length; i += 1) {
+		if (argv[i] === "--port" || argv[i] === "--host") {
+			i += 1;
+			continue;
+		}
+		out.push(argv[i]);
+	}
+	return out;
+}
+
+const runtime = new SessionRuntime({
+	entry: process.env.LYU_SERVE_ENGINE || join(here, "lyu.js"),
+	baseArgs: engineArgs(process.argv.slice(2)),
+});
+
+/** sessionId → Set<res>：SSE 订阅者 */
+const subscribers = new Map();
+
+runtime.on("event", (event) => {
+	const listeners = subscribers.get(event.sessionId);
+	if (!listeners) return;
+	const payload = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+	for (const res of listeners) {
+		try {
+			res.write(payload);
+		} catch {
+			listeners.delete(res);
+		}
+	}
+});
+
+function json(res, status, body) {
+	const text = JSON.stringify(body);
+	res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+	res.end(text);
+}
+
+async function readBody(req) {
+	const chunks = [];
+	for await (const chunk of req) chunks.push(chunk);
+	if (chunks.length === 0) return {};
+	try {
+		return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+	} catch {
+		return null;
+	}
+}
+
+const server = createServer(async (req, res) => {
+	const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+	const parts = url.pathname.split("/").filter(Boolean);
+
+	if (req.method === "GET" && url.pathname === "/health") {
+		return json(res, 200, { ok: true });
+	}
+
+	// /sessions
+	if (parts[0] === "sessions" && parts.length === 1 && req.method === "POST") {
+		const body = await readBody(req);
+		if (body === null) return json(res, 400, { error: "body 不是 JSON" });
+		if (typeof body.cwd !== "string" || !body.cwd) return json(res, 400, { error: "缺 cwd" });
+		const { sessionId } = runtime.createSession({ cwd: body.cwd, model: body.model });
+		return json(res, 201, { sessionId });
+	}
+
+	if (parts[0] === "sessions" && parts.length === 3) {
+		const id = parts[1];
+		const action = parts[2];
+
+		if (action === "events" && req.method === "GET") {
+			res.writeHead(200, {
+				"content-type": "text/event-stream; charset=utf-8",
+				"cache-control": "no-cache",
+				connection: "keep-alive",
+			});
+			res.write(": connected\n\n");
+			if (!subscribers.has(id)) subscribers.set(id, new Set());
+			subscribers.get(id).add(res);
+			const keepalive = setInterval(() => res.write(": ping\n\n"), 15_000);
+			req.on("close", () => {
+				clearInterval(keepalive);
+				subscribers.get(id)?.delete(res);
+			});
+			return;
+		}
+
+		if (action === "prompt" && req.method === "POST") {
+			const body = await readBody(req);
+			if (body === null) return json(res, 400, { error: "body 不是 JSON" });
+			if (typeof body.text !== "string") return json(res, 400, { error: "缺 text" });
+			const wait = url.searchParams.get("wait") === "1";
+			const promise = runtime.prompt(id, body.text);
+			if (!wait) {
+				promise.catch(() => {});
+				return json(res, 202, { accepted: true });
+			}
+			try {
+				return json(res, 200, { stopReason: await promise });
+			} catch (error) {
+				return json(res, 409, { error: error instanceof Error ? error.message : String(error) });
+			}
+		}
+
+		if (action === "cancel" && req.method === "POST") {
+			await runtime.cancel(id);
+			return json(res, 200, { ok: true });
+		}
+	}
+
+	if (parts[0] === "sessions" && parts.length === 2 && req.method === "DELETE") {
+		runtime.disposeSession(parts[1]);
+		return json(res, 200, { ok: true });
+	}
+
+	return json(res, 404, { error: "not found" });
+});
+
+server.listen(port, host, () => {
+	console.log(`[lyu serve] http://${host}:${port}  （SSE: /sessions/:id/events）`);
+});
