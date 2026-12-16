@@ -23,6 +23,14 @@
  */
 
 import { cosine } from "./embed.ts";
+import {
+	bm25Scores,
+	buildBm25Index,
+	CJK,
+	normalizeScores,
+	tokenize,
+	type Bm25Index,
+} from "./bm25.ts";
 import type { LoadedStore } from "./store.ts";
 import type { MemoryRecord } from "./types.ts";
 
@@ -50,45 +58,39 @@ export interface SearchOptions {
 	requireLexical?: boolean;
 	/** 余弦高到这个程度可以免词汇门（实测几乎不会触发，留作后路） */
 	bypassLexicalAbove?: number;
+	/** BM25 在最终分里的权重（0 = 关掉 BM25，只按向量排） */
+	bm25Weight?: number;
 }
 
 export const DEFAULT_PROJECT_BOOST = 0.12;
 export const DEFAULT_MIN_SCORE = 0.35;
 export const DEFAULT_LIMIT = 5;
 export const DEFAULT_BYPASS_LEXICAL = 0.82;
-
-/** 高频疑问词造出来的 bigram，命中它们不算线索。 */
-const STOP_BIGRAMS = new Set([
-	"什么", "怎么", "怎样", "如何", "哪个", "哪些", "多少", "是否", "是不", "不是",
-	"可以", "我们", "你们", "这个", "那个", "这些", "那些", "一下", "帮我", "能不",
-	"需要", "应该", "现在", "还是", "或者", "以及", "因为", "所以", "但是", "如果",
-	"时候", "地方", "东西", "问题", "一个", "有没", "没有", "知道", "告诉", "看看",
-]);
-
-const CJK = /\p{Script=Han}/u;
+/** BM25 加成权重：和 DEFAULT_PROJECT_BOOST(0.12) 一个量级——能翻近似的排序，翻不动强余弦差。 */
+export const DEFAULT_BM25_WEIGHT = 0.15;
 
 /**
  * 抽线索词：拉丁标识符（>=3 字符）+ 汉字 bigram（去停用 bigram）。
  *
- * 为什么用 bigram 而不是分词：中文没有空格，引分词器要多背一个词典依赖；
- * bigram 对「端口号/端口」这类技术词足够准，且零依赖、永不失败。
+ * 切词规则住在 `bm25.ts`（那边保留重复，BM25 要 term frequency）；
+ * 这里只是丢重复 —— 词汇重叠门只关心「有没有共享到某个词」。
  */
 export function tokens(text: string): Set<string> {
-	const out = new Set<string>();
-	const lower = text.toLowerCase();
+	return new Set(tokenize(text));
+}
 
-	for (const word of lower.match(/[a-z0-9][a-z0-9_.\-/]{2,}/g) ?? []) {
-		out.add(word);
-	}
+/** BM25 索引：按 store 对象缓存（一次检索里 searchMemory / keywordSearch 会共用）。 */
+const indexCache = new WeakMap<LoadedStore, Bm25Index>();
 
-	// 按非汉字切段，段内取相邻两字
-	for (const run of lower.match(/\p{Script=Han}+/gu) ?? []) {
-		for (let i = 0; i + 1 < run.length; i++) {
-			const bigram = run.slice(i, i + 2);
-			if (!STOP_BIGRAMS.has(bigram)) out.add(bigram);
-		}
+function bm25IndexFor(store: LoadedStore): Bm25Index {
+	let index = indexCache.get(store);
+	if (!index) {
+		index = buildBm25Index(
+			store.records.map((record) => `${record.title}\n${record.text}\n${record.files.join(" ")}`),
+		);
+		indexCache.set(store, index);
 	}
-	return out;
+	return index;
 }
 
 /** 查询与记录共享的线索词个数。 */
@@ -148,12 +150,19 @@ export function searchMemory(
 		queryText,
 		requireLexical = queryText !== undefined,
 		bypassLexicalAbove = DEFAULT_BYPASS_LEXICAL,
+		bm25Weight = DEFAULT_BM25_WEIGHT,
 	} = options;
 
 	const dim = store.dim;
 	if (dim === 0 || queryVector.length !== dim) return [];
 
 	const count = Math.min(store.records.length, Math.floor(store.vectors.length / dim));
+	// BM25 只在有 queryText 时算：纯向量模式（没给文本）行为与以前一字不差
+	const bm25 =
+		queryText === undefined || bm25Weight <= 0
+			? null
+			: normalizeScores(bm25Scores(bm25IndexFor(store), tokenize(queryText)));
+
 	const hits: Hit[] = [];
 	for (let i = 0; i < count; i++) {
 		const record = store.records[i];
@@ -161,37 +170,49 @@ export function searchMemory(
 		// 被取代的旧结论默认不参与检索：它是证据，不是答案
 		if (!includeSuperseded && record.status === "superseded") continue;
 
-		let score = cosine(store.vectors, queryVector, i * dim, dim);
-		if (project && record.project === project) score += projectBoost;
-		if (score < minScore) continue;
+		let vectorScore = cosine(store.vectors, queryVector, i * dim, dim);
+		if (project && record.project === project) vectorScore += projectBoost;
+
+		const lexicalScore = bm25 === null ? 0 : (bm25[i] ?? 0);
+		// 准入：向量达标，**或** 词法命中够强（BM25 归一化后 ≥ minScore）。
+		// 后者是加 BM25 的意义 —— 精确词命中但向量没够上（缩写、标识符、改写）也能捞回来。
+		if (vectorScore < minScore && lexicalScore < minScore) continue;
 
 		const overlap = queryText === undefined ? 0 : lexicalOverlap(record, queryText);
-		if (requireLexical && overlap === 0 && score < bypassLexicalAbove) continue;
+		if (requireLexical && overlap === 0 && vectorScore < bypassLexicalAbove) continue;
 
-		hits.push({ record, score, overlap });
+		hits.push({ record, score: vectorScore + bm25Weight * lexicalScore, overlap });
 	}
 
 	hits.sort((a, b) => b.score - a.score);
 	return hits.slice(0, limit);
 }
 
-/** 没有向量时的兜底：只看词汇重叠。够粗糙，但比「什么都不记得」强。 */
+/**
+ * 没有向量时的兜底：纯词法检索，用 BM25 排序。
+ *
+ * 以前是「共享词数 / 查询词数」—— 没有 IDF、没有 TF 饱和、没有长度归一，
+ * 长记录天然占便宜，「端口」和「的」一样重。BM25 把这三样都补上。
+ */
 export function keywordSearch(
 	store: LoadedStore,
 	query: string,
 	options: SearchOptions = {},
 ): Hit[] {
 	const { limit = DEFAULT_LIMIT, excludeIds, includeSuperseded } = options;
-	const queryTokens = tokens(query);
-	if (queryTokens.size === 0) return [];
+	const queryTerms = tokenize(query);
+	if (queryTerms.length === 0) return [];
+
+	const raw = bm25Scores(bm25IndexFor(store), queryTerms);
+	const normalized = normalizeScores(raw);
 
 	const hits: Hit[] = [];
-	for (const record of store.records) {
+	for (let i = 0; i < store.records.length; i++) {
+		const record = store.records[i];
 		if (excludeIds?.has(record.id)) continue;
 		if (!includeSuperseded && record.status === "superseded") continue;
-		const overlap = lexicalOverlap(record, query);
-		if (overlap === 0) continue;
-		hits.push({ record, score: overlap / queryTokens.size, overlap });
+		if ((raw[i] ?? 0) === 0) continue;
+		hits.push({ record, score: normalized[i] ?? 0, overlap: lexicalOverlap(record, query) });
 	}
 	hits.sort((a, b) => b.score - a.score || b.overlap - a.overlap);
 	return hits.slice(0, limit);
