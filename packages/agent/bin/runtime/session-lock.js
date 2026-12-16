@@ -56,10 +56,14 @@ export function activeLock(sessionFile) {
  * 抢占会话。
  * @returns {{ ok: true } | { ok: false, owner: object }}
  */
-export function claimSessionLock(sessionFile, meta = {}) {
+export function claimSessionLock(sessionFile, meta = {}, { allowPids = [] } = {}) {
 	if (!sessionFile) return { ok: true }; // 临时会话（--no-session）没文件
 	const holder = activeLock(sessionFile);
-	if (holder && holder.pid !== process.pid) return { ok: false, owner: holder };
+	// 锁的持有者是自己起的引擎子进程（引擎里的 sessions 扩展也写锁）→ 也算自己的，
+	// 不然后升级时旧 serve 起的引擎会被自己的锁挡住（session/new 报 Internal error）
+	if (holder && holder.pid !== process.pid && !allowPids.includes(holder.pid)) {
+		return { ok: false, owner: holder };
+	}
 	try {
 		writeFileSync(
 			lockPath(sessionFile),

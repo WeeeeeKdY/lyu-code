@@ -230,7 +230,11 @@ export class SessionRuntime extends EventEmitter {
 
 		// 会话占用声明：别的进程占着就不许开（引擎没有锁，这一层只能我们挡）
 		if (session.sessionFile) {
-			const claimed = claimSessionLock(session.sessionFile, { sessionId: session.id, cwd });
+			const claimed = claimSessionLock(
+				session.sessionFile,
+				{ sessionId: session.id, cwd },
+				{ allowPids: [session.client.child?.pid].filter((pid) => typeof pid === "number") },
+			);
 			if (!claimed.ok) {
 				this.sessions.delete(session.id);
 				session.client.close();

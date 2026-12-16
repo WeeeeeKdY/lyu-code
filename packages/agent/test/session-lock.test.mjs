@@ -62,6 +62,16 @@ try {
 		assert.equal(readFileSync(lockPath(sessionFile), "utf-8").includes('"pid":1'), true);
 	});
 
+	it("allowPids 里列出的持有者（自己起的引擎子进程）也算自己的", () => {
+		releaseSessionLock(sessionFile);
+		writeFileSync(lockPath(sessionFile), JSON.stringify({ pid: 1 }));
+		const denied = claimSessionLock(sessionFile);
+		assert.equal(denied.ok, false, "不在 allowPids 里 → 还是被挡");
+		const allowed = claimSessionLock(sessionFile, {}, { allowPids: [1] });
+		assert.equal(allowed.ok, true, "在自己起的引擎 pid 里 → 放行");
+		rmSync(lockPath(sessionFile), { force: true });
+	});
+
 	it("持有者的 pid 已经死了 → 陈旧锁，直接接管", () => {
 		// 999999 在系统 pid 上限内但几乎不可能存在
 		writeFileSync(lockPath(sessionFile), JSON.stringify({ pid: 999999 }));
