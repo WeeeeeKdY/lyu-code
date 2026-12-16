@@ -2,6 +2,10 @@
  * `lyu-serve` 的 e2e：HTTP + SSE，引擎换成假引擎（不调 LLM）。
  *
  *   node test/serve.e2e.mjs
+ *
+ * 两个场景各自起一个服务（env 不同）：
+ *   1. 普通 turn：/health、/sessions、SSE、prompt(202/wait=1)、cancel、DELETE
+ *   2. 审批：SSE 收到 permission_request → POST /permission 放行 → turn 继续
  */
 
 import path from "node:path";
@@ -12,74 +16,51 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const serveBin = path.join(here, "..", "bin", "lyu-serve.js");
 const fakeEngine = path.join(here, "fake-rpc-engine.mjs");
 
-const port = 18000 + (process.pid % 2000);
-const base = `http://127.0.0.1:${port}`;
-
-const child = spawn(process.execPath, [serveBin, "--port", String(port)], {
-	env: { ...process.env, LYU_SERVE_ENGINE: fakeEngine },
-	stdio: ["ignore", "pipe", "pipe"],
-});
-child.stdout.on("data", (chunk) => process.stdout.write(chunk));
-child.stderr.on("data", (chunk) => process.stderr.write(chunk));
-
+let failed = 0;
 function check(name, fn) {
 	try {
 		fn();
 		console.log(`  ✓ ${name}`);
 	} catch (error) {
-		console.error(`  ✗ ${name}\n    ${error.message}`);
-		child.kill();
-		process.exit(1);
+		failed += 1;
+		console.error(`  ✗ ${name}\n      ${error.message}`);
 	}
 }
 
-async function waitForHealth() {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 起一个 lyu-serve（端口按 pid+偏移，避免撞车），等到 /health 通。 */
+async function startServer(port, env = {}) {
+	const base = `http://127.0.0.1:${port}`;
+	const child = spawn(process.execPath, [serveBin, "--port", String(port)], {
+		env: { ...process.env, LYU_SERVE_ENGINE: fakeEngine, ...env },
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	child.stdout.on("data", (chunk) => process.stdout.write(chunk));
+	child.stderr.on("data", (chunk) => process.stderr.write(chunk));
 	for (let i = 0; i < 100; i += 1) {
 		try {
-			const res = await fetch(`${base}/health`);
-			if (res.ok) return;
+			if ((await fetch(`${base}/health`)).ok) return { base, child };
 		} catch {
 			/* 还没起来 */
 		}
-		await new Promise((r) => setTimeout(r, 50));
+		await sleep(50);
 	}
-	throw new Error("lyu-serve 没起来");
+	child.kill();
+	throw new Error(`端口 ${port} 上的 lyu-serve 没起来`);
 }
 
-try {
-	await waitForHealth();
-	const health = await (await fetch(`${base}/health`)).json();
-	check("/health", () => {
-		if (health.ok !== true) throw new Error(JSON.stringify(health));
-	});
-
-	const created = await (
-		await fetch(`${base}/sessions`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ cwd: here }),
-		})
-	).json();
-	check("POST /sessions 返回 sessionId", () => {
-		if (!created.sessionId) throw new Error(JSON.stringify(created));
-	});
-
-	// 开 SSE，收事件
-	const sseRes = await fetch(`${base}/sessions/${created.sessionId}/events`);
-	check("SSE 响应头是 text/event-stream", () => {
-		if (!String(sseRes.headers.get("content-type") ?? "").includes("text/event-stream")) {
-			throw new Error(`content-type=${sseRes.headers.get("content-type")}`);
-		}
-	});
-
-	const reader = sseRes.body.getReader();
+/** 开一个 SSE 连接，把事件吐回数组。 */
+async function subscribe(base, sessionId) {
+	const res = await fetch(`${base}/sessions/${sessionId}/events`);
+	const reader = res.body.getReader();
 	const decoder = new TextDecoder();
-	let buffer = "";
 	const events = [];
-	const pump = (async () => {
+	let buffer = "";
+	void (async () => {
 		for (;;) {
 			const { value, done } = await reader.read();
-			if (done) break;
+			if (done) return;
 			buffer += decoder.decode(value, { stream: true });
 			let index;
 			while ((index = buffer.indexOf("\n\n")) >= 0) {
@@ -94,57 +75,151 @@ try {
 			}
 		}
 	})();
+	return { res, events, close: () => reader.cancel().catch(() => {}) };
+}
 
-	const promptRes = await fetch(`${base}/sessions/${created.sessionId}/prompt`, {
+async function createSession(base, body = { cwd: here }) {
+	const res = await fetch(`${base}/sessions`, {
 		method: "POST",
 		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ text: "hi" }),
+		body: JSON.stringify(body),
 	});
-	check("POST /prompt 返回 202 accepted", () => {
-		if (promptRes.status !== 202) throw new Error(`status=${promptRes.status}`);
-	});
+	return res.json();
+}
 
-	// 等 turn_done
-	for (let i = 0; i < 200 && !events.some((e) => e.type === "turn_done"); i += 1) {
-		await new Promise((r) => setTimeout(r, 25));
+// ── 场景 1：普通 turn ────────────────────────────────────────────
+console.log("场景 1：普通 turn");
+{
+	const port = 18000 + (process.pid % 2000);
+	const { base, child } = await startServer(port);
+	try {
+		const health = await (await fetch(`${base}/health`)).json();
+		check("/health", () => {
+			if (health.ok !== true) throw new Error(JSON.stringify(health));
+		});
+
+		const created = await createSession(base);
+		check("POST /sessions 返回 sessionId", () => {
+			if (!created.sessionId) throw new Error(JSON.stringify(created));
+		});
+
+		const sse = await subscribe(base, created.sessionId);
+		check("SSE 响应头是 text/event-stream", () => {
+			const type = String(sse.res.headers.get("content-type") ?? "");
+			if (!type.includes("text/event-stream")) throw new Error(`content-type=${type}`);
+		});
+
+		const promptRes = await fetch(`${base}/sessions/${created.sessionId}/prompt`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ text: "hi" }),
+		});
+		check("POST /prompt 返回 202 accepted", () => {
+			if (promptRes.status !== 202) throw new Error(`status=${promptRes.status}`);
+		});
+
+		for (let i = 0; i < 200 && !sse.events.some((e) => e.type === "turn_done"); i += 1) await sleep(25);
+
+		check("SSE 收到 text_delta 两条", () => {
+			const text = sse.events
+				.filter((e) => e.type === "text_delta")
+				.map((e) => e.text)
+				.join("");
+			if (text !== "Hello world") throw new Error(`拼出来是 ${JSON.stringify(text)}`);
+		});
+
+		check("SSE 收到 tool_start / tool_end / turn_done", () => {
+			for (const type of ["tool_start", "tool_end", "turn_done"]) {
+				if (!sse.events.some((e) => e.type === type)) throw new Error(`没收到 ${type}`);
+			}
+			const end = sse.events.find((e) => e.type === "tool_end");
+			if (end.name !== "bash" || end.isError !== false) throw new Error(JSON.stringify(end));
+		});
+
+		const waited = await fetch(`${base}/sessions/${created.sessionId}/prompt?wait=1`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ text: "again" }),
+		});
+		const waitedBody = await waited.json();
+		check("POST /prompt?wait=1 等 turn 结束并回 stopReason", () => {
+			if (waitedBody.stopReason !== "end_turn") throw new Error(JSON.stringify(waitedBody));
+		});
+
+		const del = await fetch(`${base}/sessions/${created.sessionId}`, { method: "DELETE" });
+		check("DELETE /sessions/:id", () => {
+			if (del.status !== 200) throw new Error(`status=${del.status}`);
+		});
+
+		await sse.close();
+	} finally {
+		child.kill();
 	}
+}
 
-	check("SSE 收到 text_delta 两条", () => {
-		const text = events.filter((e) => e.type === "text_delta").map((e) => e.text).join("");
-		if (text !== "Hello world") throw new Error(`拼出来是 ${JSON.stringify(text)}`);
-	});
+// ── 场景 2：审批 ────────────────────────────────────────────────
+console.log("\n场景 2：SSE 收到审批请求 → HTTP 回答");
+{
+	const port = 18200 + (process.pid % 2000);
+	const { base, child } = await startServer(port, { FAKE_RPC_CONFIRM: "1" });
+	try {
+		const created = await createSession(base);
+		const sse = await subscribe(base, created.sessionId);
 
-	check("SSE 收到 tool_start / tool_end / turn_done", () => {
-		for (const type of ["tool_start", "tool_end", "turn_done"]) {
-			if (!events.some((e) => e.type === type)) throw new Error(`没收到 ${type}`);
-		}
-		const end = events.find((e) => e.type === "tool_end");
-		if (end.name !== "bash" || end.isError !== false) throw new Error(JSON.stringify(end));
-	});
+		void fetch(`${base}/sessions/${created.sessionId}/prompt`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ text: "hi" }),
+		});
 
-	// ?wait=1：等这个 turn 结束再回
-	const waited = await fetch(`${base}/sessions/${created.sessionId}/prompt?wait=1`, {
-		method: "POST",
-		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ text: "again" }),
-	});
-	const waitedBody = await waited.json();
-	check("POST /prompt?wait=1 等 turn 结束并回 stopReason", () => {
-		if (waitedBody.stopReason !== "end_turn") throw new Error(JSON.stringify(waitedBody));
-	});
+		for (let i = 0; i < 200 && !sse.events.some((e) => e.type === "permission_request"); i += 1) await sleep(25);
 
-	let del = await fetch(`${base}/sessions/${created.sessionId}`, { method: "DELETE" });
-	check("DELETE /sessions/:id", () => {
-		if (del.status !== 200) throw new Error(`status=${del.status}`);
-	});
+		const request = sse.events.find((e) => e.type === "permission_request");
+		check("SSE 收到 permission_request（带 requestId / title / message）", () => {
+			if (!request) throw new Error("没收到 permission_request");
+			if (!request.requestId) throw new Error("缺 requestId");
+			if (request.title !== "需要确认") throw new Error(`title=${request.title}`);
+			if (!String(request.message).includes("rm -rf")) throw new Error(`message=${request.message}`);
+		});
+		check("审批没回之前不会往下跑（没有 tool_start）", () => {
+			if (sse.events.some((e) => e.type === "tool_start")) throw new Error("居然已经跑了工具");
+		});
 
-	await reader.cancel().catch(() => {});
-	await pump.catch(() => {});
-	console.log("\n✅ lyu-serve 全部通过");
-	child.kill();
-	process.exit(0);
-} catch (error) {
-	console.error(`\n❌ ${error?.message ?? error}`);
-	child.kill();
+		const answer = await fetch(`${base}/sessions/${created.sessionId}/permission`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ requestId: request?.requestId, confirmed: true }),
+		});
+		check("POST /permission 返回 200", () => {
+			if (answer.status !== 200) throw new Error(`status=${answer.status}`);
+		});
+
+		for (let i = 0; i < 200 && !sse.events.some((e) => e.type === "turn_done"); i += 1) await sleep(25);
+
+		check("放行后 turn 跑完：permission_result / 文本 / 工具 / turn_done", () => {
+			const result = sse.events.find((e) => e.type === "permission_result");
+			if (result?.confirmed !== true) throw new Error(`permission_result=${JSON.stringify(result)}`);
+			if (!sse.events.some((e) => e.type === "tool_start")) throw new Error("工具没跑");
+			if (!sse.events.some((e) => e.type === "turn_done")) throw new Error("turn 没结束");
+		});
+
+		const again = await fetch(`${base}/sessions/${created.sessionId}/permission`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ requestId: request?.requestId, confirmed: true }),
+		});
+		check("重复回答同一条 → 409", () => {
+			if (again.status !== 409) throw new Error(`status=${again.status}`);
+		});
+
+		await sse.close();
+	} finally {
+		child.kill();
+	}
+}
+
+if (failed > 0) {
+	console.error(`\n❌ ${failed} 条没过`);
 	process.exit(1);
 }
+console.log("\n✅ lyu-serve 全部通过");

@@ -9,28 +9,54 @@
  *
  * **失败一律放行**（fail-open），因为「永不打断会话」优先：门禁自身出 bug
  * 不应该让用户连正常命令都跑不了。要反过来设 `PI_GUARD_FAIL=closed`。
+ *
+ * 写操作作用域（可选）：`PI_GUARD_WRITE_SCOPE=cwd` 时，写文件落在会话目录（cwd）
+ * 与 `guard.json` 的 `allowWrite` 白名单之外就要问。默认不启用 —— headless 下
+ * 「写哪儿都要问」等于什么都做不了。
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { agentDir } from "../src/agent-dir.ts";
-import { judgeCommand, judgeFilePath, type Verdict } from "../src/guard/rules.ts";
+import {
+	judgeCommand,
+	judgeFilePath,
+	judgeWriteScope,
+	type Verdict,
+} from "../src/guard/rules.ts";
 
 type Mode = "off" | "audit" | "ask" | "strict";
 
 const MODE = (process.env.PI_GUARD_MODE ?? "ask") as Mode;
 const FAIL_CLOSED = process.env.PI_GUARD_FAIL === "closed";
 const AUDIT_PATH = join(agentDir(), "guard-audit.jsonl");
+/** any（默认，上游行为）| cwd（把写收进会话目录 + 白名单） */
+const WRITE_SCOPE = process.env.PI_GUARD_WRITE_SCOPE === "cwd" ? "cwd" : "any";
 
-/** 用户豁免：`~/.pi/agent/guard.json` 里的 `{ "allow": ["rule-id", ...] }` */
-function loadAllowlist(): Set<string> {
+interface GuardConfig {
+	/** 豁免的规则 id */
+	allow: Set<string>;
+	/** 永远放行的写目录（`judgeWriteScope` 用，`~/` 展开） */
+	allowWrite: string[];
+}
+
+/** 用户豁免：`~/.pi/agent/guard.json` 里的 `{ "allow": [...], "allowWrite": [...] }` */
+function loadConfig(): GuardConfig {
 	const path = join(agentDir(), "guard.json");
-	if (!existsSync(path)) return new Set();
+	if (!existsSync(path)) return { allow: new Set(), allowWrite: [] };
 	try {
-		const parsed = JSON.parse(readFileSync(path, "utf-8")) as { allow?: string[] };
-		return new Set(Array.isArray(parsed.allow) ? parsed.allow : []);
+		const parsed = JSON.parse(readFileSync(path, "utf-8")) as {
+			allow?: string[];
+			allowWrite?: string[];
+		};
+		return {
+			allow: new Set(Array.isArray(parsed.allow) ? parsed.allow : []),
+			allowWrite: Array.isArray(parsed.allowWrite)
+				? parsed.allowWrite.filter((dir) => typeof dir === "string" && dir)
+				: [],
+		};
 	} catch {
-		return new Set();
+		return { allow: new Set(), allowWrite: [] };
 	}
 }
 
@@ -54,7 +80,8 @@ function preview(value: unknown, max = 400): string {
 }
 
 export default function guardExtension(pi: any) {
-	const allowlist = loadAllowlist();
+	const config = loadConfig();
+	const allowlist = config.allow;
 
 	pi.on("tool_call", async (event: any, ctx: any) => {
 		if (MODE === "off") return;
@@ -69,6 +96,10 @@ export default function guardExtension(pi: any) {
 			} else if (toolName === "write" || toolName === "edit") {
 				const path = typeof input.path === "string" ? input.path : "";
 				verdict = judgeFilePath(path, "write");
+				// 把写收进会话目录时，先过作用域；敏感文件已在上面判成 ask 的保持不动
+				if (verdict.level === "allow" && WRITE_SCOPE === "cwd") {
+					verdict = judgeWriteScope(path, String(ctx?.cwd ?? ""), config.allowWrite);
+				}
 			} else {
 				return;
 			}
@@ -167,9 +198,10 @@ export default function guardExtension(pi: any) {
 			emit(
 				[
 					`模式：${MODE}${FAIL_CLOSED ? "（fail-closed）" : "（fail-open）"}`,
+					`写作用域：${WRITE_SCOPE}${WRITE_SCOPE === "cwd" ? `（白名单：${config.allowWrite.join(", ") || "无"}）` : ""}`,
 					`豁免规则：${allowlist.size > 0 ? [...allowlist].join(", ") : "无"}`,
 					`审计：${AUDIT_PATH}`,
-					`改模式：PI_GUARD_MODE=off|audit|ask|strict`,
+					`改模式：PI_GUARD_MODE=off|audit|ask|strict；写作用域：PI_GUARD_WRITE_SCOPE=cwd`,
 				].join("\n"),
 			);
 		},

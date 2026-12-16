@@ -13,6 +13,9 @@
  * 每条规则都带 id 和理由，审计日志里能看出是「哪条规则、因为什么」拦的。
  */
 
+import { homedir } from "node:os";
+import { isAbsolute, join, relative, resolve } from "node:path";
+
 export type GuardLevel = "allow" | "ask" | "deny";
 
 export interface Verdict {
@@ -207,4 +210,36 @@ export function judgeFilePath(path: string, action: "read" | "write"): Verdict {
 	if (!SENSITIVE_PATH.test(path)) return ALLOW;
 	if (action === "read") return ALLOW;
 	return ask("write-secret", `${path} 看起来是凭据/环境变量文件，写入容易泄密或泄露密钥`);
+}
+
+/** `~/x` → 家目录下的真实路径，其余原样。 */
+export function expandHome(path: string): string {
+	if (path === "~") return homedir();
+	if (path.startsWith("~/")) return join(homedir(), path.slice(2));
+	return path;
+}
+
+/** target 是否落在 dir 里（含 dir 本身）；相对路径按 cwd 解析。 */
+export function isInsideDir(target: string, dir: string, cwd: string): boolean {
+	if (!target || !dir) return false;
+	const resolvedTarget = resolve(cwd, expandHome(target));
+	const resolvedDir = resolve(cwd, expandHome(dir));
+	const rel = relative(resolvedDir, resolvedTarget);
+	return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+/**
+ * 写操作的作用域：cwd 与白名单目录之外的写要不要问。
+ *
+ * 只在把范围收进 cwd 时启用（`PI_GUARD_WRITE_SCOPE=cwd`）—— 默认不启用，
+ * 因为「写哪儿都要问」在 headless（`-p`、workflow 节点）里等于什么都做不了。
+ * 白名单目录（`guard.json` 的 `allowWrite`）永远放行。
+ */
+export function judgeWriteScope(path: string, cwd: string, allowDirs: string[]): Verdict {
+	if (!path || !cwd) return ALLOW;
+	if (isInsideDir(path, cwd, cwd)) return ALLOW;
+	for (const dir of allowDirs) {
+		if (isInsideDir(path, dir, cwd)) return ALLOW;
+	}
+	return ask("write-outside", `${path} 在会话目录（${cwd}）之外，也不在 guard.json 的 allowWrite 白名单里`);
 }

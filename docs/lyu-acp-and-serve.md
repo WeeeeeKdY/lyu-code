@@ -64,7 +64,30 @@ lyu serve --port 8790 --host 127.0.0.1     # 默认 8790 / 127.0.0.1
 | `GET /sessions/:id/events` | SSE，`event: <type>` + `data: <标准事件 JSON>` |
 | `POST /sessions/:id/prompt` `{ text }` | → `202 { accepted: true }`；加 `?wait=1` 则等 turn 结束回 `{ stopReason }` |
 | `POST /sessions/:id/cancel` | 打断当前 turn |
+| `POST /sessions/:id/permission` `{ requestId, confirmed }` | 回答 SSE 里的 `permission_request`；已经答过/超时 → `409` |
 | `DELETE /sessions/:id` | 结束会话、杀掉引擎子进程 |
+
+### 审批（guard 的 ask 级操作）
+
+引擎在 `--mode rpc` 下 `ctx.hasUI` 为真，所以 pi-guard 的 ask 级操作会调 `ctx.ui.confirm`
+—— 它发一条 `extension_ui_request{method:"confirm"}` 然后**等回话**。等不到就一直挂着，
+所以传输层必须回 `extension_ui_response`：
+
+```
+引擎 extension_ui_request(confirm)
+  └─ SessionRuntime 归一化成 permission_request{requestId,title,message}
+       ├─ lyu acp  → ACP session/request_permission（allow_once / reject_once）
+       └─ lyu serve → SSE 的 permission_request 事件 + POST /sessions/:id/permission
+             结果统一回到 SessionRuntime.respondPermission() → extension_ui_response
+```
+
+- 没人回：`LYU_PERMISSION_TIMEOUT_MS`（默认 120s）后按**拒绝**回，并补一条 `permission_result{timedOut:true}`。
+- 客户端不支持/断开：按拒绝（权限问题一律 fail-closed）。
+- `select` / `input` / `editor` 这几类 UI 请求我们没法呈现 → 直接回 `cancelled`，不让扩展干等。
+- `notify` / `setStatus` / `setWidget` 这类不需要回话的，丢掉。
+
+写操作的范围由 guard 决定（`PI_GUARD_WRITE_SCOPE=cwd` 时只放行会话目录 + `guard.json` 的 `allowWrite`；
+否则只在写凭据类敏感文件时问）。默认 `any`：headless 下「写哪儿都要问」等于什么都做不了。
 
 ## 测试
 
@@ -72,11 +95,13 @@ lyu serve --port 8790 --host 127.0.0.1     # 默认 8790 / 127.0.0.1
 
 ```bash
 cd packages/agent
-node test/acp.e2e.mjs      # 用官方 ACP 客户端 SDK 走真协议
-node test/serve.e2e.mjs    # HTTP + SSE
+node test/token-estimate.test.mjs   # roadmap #2 的两条补丁
+node test/acp.e2e.mjs               # 用官方 ACP 客户端 SDK 走真协议（含审批 4 个场景）
+node test/serve.e2e.mjs             # HTTP + SSE（含审批）
 ```
 
 ## 还没做的
 
-- **权限策略**（roadmap #3）：现在 `permission_request` 只透传，ACP 的 `session/request_permission` 还没接。
 - **session/load、session/list**：ACP 侧只做了 new / prompt / cancel，历史会话还不能从编辑器里挂上来。
+- 审批只有 `allow_once` / `reject_once` 两个选项：没有「这次会话都允许」的会话级授权。
+- 沙箱：guard 是**规则匹配**（危险命令 + 敏感文件 + 可选写作用域），不是 OS 级沙箱。

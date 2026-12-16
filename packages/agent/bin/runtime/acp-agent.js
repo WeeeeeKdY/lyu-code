@@ -10,6 +10,7 @@
  *   session/new        → { sessionId }
  *   session/prompt     → 跑一个 turn，期间用 session/update 流式推事件，最后回 stopReason
  *   session/cancel     → 通知，打断当前 turn
+ *   session/request_permission ← 反向：引擎要审批（guard 的 ctx.ui.confirm）时问客户端
  */
 
 import { agent, methods, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
@@ -101,8 +102,12 @@ export function createAcpAgent({ runtime, version }) {
 		void runtime.cancel(params.sessionId);
 	});
 
-	// 标准事件 → session/update 通知
+	// 标准事件 → session/update 通知；审批请求另走 session/request_permission
 	runtime.on("event", (event) => {
+		if (event.type === "permission_request") {
+			void askClientPermission(event);
+			return;
+		}
 		const update = toAcpUpdate(event);
 		if (!update || !connection) return;
 		connection.client
@@ -111,6 +116,34 @@ export function createAcpAgent({ runtime, version }) {
 				// 客户端断开时通知会失败，不影响会话本身
 			});
 	});
+
+	const PERMISSION_OPTIONS = [
+		{ optionId: "allow", name: "允许", kind: "allow_once" },
+		{ optionId: "deny", name: "拒绝", kind: "reject_once" },
+	];
+
+	/** 问客户端要不要放行；客户端不支持/断开 → 拒绝（权限问题一律 fail-closed）。 */
+	async function askClientPermission(event) {
+		if (!connection) {
+			runtime.respondPermission(event.sessionId, event.requestId, false);
+			return;
+		}
+		try {
+			const result = await connection.client.request(methods.client.session.requestPermission, {
+				sessionId: event.sessionId,
+				toolCall: {
+					toolCallId: event.requestId,
+					title: event.title,
+					rawInput: { message: event.message },
+				},
+				options: PERMISSION_OPTIONS,
+			});
+			const selected = result?.outcome?.outcome === "selected" ? result.outcome.optionId : undefined;
+			runtime.respondPermission(event.sessionId, event.requestId, selected === "allow");
+		} catch {
+			runtime.respondPermission(event.sessionId, event.requestId, false);
+		}
+	}
 
 	return {
 		app,

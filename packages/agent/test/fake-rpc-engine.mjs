@@ -5,10 +5,14 @@
  *
  *   prompt → 回 response，然后流式吐 text_delta ×2 + 一次 tool 调用 + agent_settled
  *   abort  → 回 response，然后 agent_settled{aborted:true}
+ *
+ * FAKE_RPC_CONFIRM=1 时，turn 开头先发一条 extension_ui_request（method=confirm）等回话，
+ * 拿到 `extension_ui_response` 才继续 —— 模拟 guard 的 ctx.ui.confirm。用户拒了就不跑工具。
  */
 
 import { createInterface } from "node:readline";
 import { appendFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 
 const logFile = process.env.FAKE_RPC_LOG;
 function log(entry) {
@@ -26,25 +30,46 @@ function emit(record) {
 	process.stdout.write(`${JSON.stringify(record)}\n`);
 }
 
-function streamTurn() {
-	// 真引擎在 response 之后才发事件流；这里也放到下一个 tick
-	setTimeout(() => {
-		emit({ type: "agent_start" });
-		emit({ type: "turn_start" });
-		emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Hello " } });
-		emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "world" } });
-		emit({ type: "tool_execution_start", toolCallId: "call_1", toolName: "bash", args: { command: "echo hi" } });
-		emit({
-			type: "tool_execution_end",
-			toolCallId: "call_1",
-			toolName: "bash",
-			result: { content: [{ type: "text", text: "hi" }] },
-			isError: false,
-			durationMs: 3,
-		});
-		emit({ type: "turn_end" });
-		emit({ type: "agent_settled", aborted: false });
-	}, 10);
+/** requestId → resolve(confirmed) */
+const pendingConfirms = new Map();
+
+function askConfirm(title, message) {
+	const id = `ui-${randomUUID()}`;
+	return new Promise((resolve) => {
+		pendingConfirms.set(id, resolve);
+		emit({ type: "extension_ui_request", id, method: "confirm", title, message });
+	});
+}
+
+async function streamTurn() {
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	emit({ type: "agent_start" });
+	emit({ type: "turn_start" });
+
+	if (process.env.FAKE_RPC_CONFIRM === "1") {
+		const confirmed = await askConfirm("需要确认", "rm -rf /tmp/x 看起来危险");
+		log({ type: "__fake_confirm", confirmed });
+		if (!confirmed) {
+			// 被拒：不跑工具，直接收尾（guard 的语境里这也是「拦下来」）
+			emit({ type: "turn_end" });
+			emit({ type: "agent_settled", aborted: false });
+			return;
+		}
+	}
+
+	emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Hello " } });
+	emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "world" } });
+	emit({ type: "tool_execution_start", toolCallId: "call_1", toolName: "bash", args: { command: "echo hi" } });
+	emit({
+		type: "tool_execution_end",
+		toolCallId: "call_1",
+		toolName: "bash",
+		result: { content: [{ type: "text", text: "hi" }] },
+		isError: false,
+		durationMs: 3,
+	});
+	emit({ type: "turn_end" });
+	emit({ type: "agent_settled", aborted: false });
 }
 
 const rl = createInterface({ input: process.stdin });
@@ -57,9 +82,20 @@ rl.on("line", (line) => {
 		return;
 	}
 	log(record);
+
+	// UI 回话：不是命令，是上面 askConfirm 等的那个结果
+	if (record.type === "extension_ui_response") {
+		const resolve = pendingConfirms.get(record.id);
+		if (resolve) {
+			pendingConfirms.delete(record.id);
+			resolve(record.confirmed === true);
+		}
+		return;
+	}
+
 	if (record.type === "prompt") {
 		reply(record.id, "prompt", { disposition: "started" });
-		streamTurn();
+		void streamTurn();
 		return;
 	}
 	if (record.type === "abort") {

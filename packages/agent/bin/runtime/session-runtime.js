@@ -11,14 +11,23 @@
  *   thinking_delta    { text }
  *   tool_start        { id, name, args }
  *   tool_end          { id, name, isError, durationMs, output }
- *   permission_request{ requestId, kind, ... }（扩展的 UI 请求，权限用；先透传）
+ *   permission_request{ requestId, title, message }   扩展要审批（guard 的 ctx.ui.confirm）
+ *   permission_result { requestId, confirmed, timedOut }   审批的结果（回了哪一条）
  *   turn_done         { stopReason }
  *   stderr            { text }（调试用）
+ *
+ * 权限：引擎在 rpc 模式下 `ctx.hasUI` 为真，guard 的 ask 级操作会调 `ctx.ui.confirm` →
+ * 发一条 `extension_ui_request`（method=confirm）然后**等回话**。等不到就永远挂着，
+ * 所以这里必须有人回 `extension_ui_response`：传输层调 `respondPermission()`，
+ * 超时没人回就按拒绝回（LYU_PERMISSION_TIMEOUT_MS，默认 120s）。
  */
 
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import { RpcClient } from "./rpc-client.js";
+
+/** 审批没人回话就等这么久，然后按拒绝回（别让引擎无限挂着）。 */
+const PERMISSION_TIMEOUT_MS = Number(process.env.LYU_PERMISSION_TIMEOUT_MS ?? 120_000);
 
 /** 引擎事件 → 标准事件。不认识的原样丢掉（不过量转发）。 */
 function normalizeEngineEvent(record) {
@@ -50,9 +59,25 @@ function normalizeEngineEvent(record) {
 				durationMs: record.durationMs,
 				output: record.result ?? null,
 			};
-		case "extension_ui_request":
-			// 扩展（guard 等）向 UI 要输入：权限确认走这里。
-			return { type: "permission_request", raw: record };
+		case "extension_ui_request": {
+			// 扩展（guard 等）向 UI 要输入。只有 confirm 是「要审批」的。
+			const requestId = String(record.id ?? "");
+			if (record.method === "confirm") {
+				return {
+					type: "permission_request",
+					requestId,
+					title: record.title ?? "需要确认",
+					message: record.message ?? "",
+					raw: record,
+				};
+			}
+			if (record.method === "select" || record.method === "input" || record.method === "editor") {
+				// 这几种要回话，但我们这边没法呈现 —— 回 cancelled，别让扩展干等。
+				return { type: "ui_unsupported", requestId, method: record.method };
+			}
+			// notify / setStatus / setWidget / setTitle / set_editor_text：不需要回话，丢掉。
+			return null;
+		}
 		case "agent_settled":
 			return { type: "turn_done", stopReason: record.aborted ? "cancelled" : "end_turn" };
 		default:
@@ -92,11 +117,26 @@ export class SessionRuntime extends EventEmitter {
 			busy: false,
 			/** 同一次 turn 里等待 turn_done 的回调 */
 			onSettled: null,
+			/** 还没回话的审批：requestId → { timer } */
+			pendingPermissions: new Map(),
 		};
 
 		client.on("event", (record) => {
 			const event = normalizeEngineEvent(record);
 			if (!event) return;
+
+			if (event.type === "permission_request") {
+				// 先登记再发事件：消费者拿到事件就可以立刻回话。
+				const timer = setTimeout(() => {
+					this.#answerPermission(session, sessionId, event.requestId, false, true);
+				}, PERMISSION_TIMEOUT_MS);
+				timer.unref?.();
+				session.pendingPermissions.set(event.requestId, { timer });
+			} else if (event.type === "ui_unsupported") {
+				client.notify("extension_ui_response", { id: event.requestId, cancelled: true });
+				return;
+			}
+
 			if (event.type === "turn_done") {
 				const settle = session.onSettled;
 				session.onSettled = null;
@@ -107,6 +147,8 @@ export class SessionRuntime extends EventEmitter {
 		});
 		client.on("stderr", (text) => this.emit("event", { sessionId, type: "stderr", text }));
 		client.on("exit", ({ code, signal }) => {
+			for (const { timer } of session.pendingPermissions.values()) clearTimeout(timer);
+			session.pendingPermissions.clear();
 			const settle = session.onSettled;
 			session.onSettled = null;
 			settle?.(signal ? "cancelled" : "end_turn");
@@ -162,9 +204,33 @@ export class SessionRuntime extends EventEmitter {
 		}
 	}
 
+	/**
+	 * 回答一条审批（两个传输层都调它）。
+	 * @returns {boolean} 是否真有一条待审批（重复回答/超时后再答返回 false）
+	 */
+	respondPermission(sessionId, requestId, confirmed) {
+		const session = this.sessions.get(sessionId);
+		if (!session) return false;
+		return this.#answerPermission(session, sessionId, requestId, confirmed === true, false);
+	}
+
+	#answerPermission(session, sessionId, requestId, confirmed, timedOut) {
+		const pending = session.pendingPermissions.get(requestId);
+		if (!pending) return false;
+		clearTimeout(pending.timer);
+		session.pendingPermissions.delete(requestId);
+		if (!session.client.closed) {
+			session.client.notify("extension_ui_response", { id: requestId, confirmed });
+		}
+		this.emit("event", { sessionId, type: "permission_result", requestId, confirmed, timedOut });
+		return true;
+	}
+
 	disposeSession(sessionId) {
 		const session = this.sessions.get(sessionId);
 		if (!session) return;
+		for (const { timer } of session.pendingPermissions.values()) clearTimeout(timer);
+		session.pendingPermissions.clear();
 		this.sessions.delete(sessionId);
 		session.client.close();
 	}
