@@ -98,9 +98,26 @@ console.log("场景 1：普通 turn");
 			if (health.ok !== true) throw new Error(JSON.stringify(health));
 		});
 
+		const listed = await (await fetch(`${base}/sessions`)).json();
+		check("GET /sessions 返回会话列表（空库也是一个空数组）", () => {
+			if (!Array.isArray(listed.sessions)) throw new Error(JSON.stringify(listed));
+		});
+
+		const missing = await fetch(`${base}/sessions`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ sessionId: "不存在的会话" }),
+		});
+		check("POST /sessions 给不存在的 sessionId → 404", () => {
+			if (missing.status !== 404) throw new Error(`status=${missing.status}`);
+		});
+
 		const created = await createSession(base);
 		check("POST /sessions 返回 sessionId", () => {
 			if (!created.sessionId) throw new Error(JSON.stringify(created));
+		});
+		check("sessionId 用的是引擎那一侧的 id", () => {
+			if (created.sessionId !== "fake-session-1") throw new Error(`sessionId=${created.sessionId}`);
 		});
 
 		const sse = await subscribe(base, created.sessionId);

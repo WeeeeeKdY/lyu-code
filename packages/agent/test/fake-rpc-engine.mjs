@@ -3,8 +3,10 @@
  * 假引擎：只说 RPC 协议（--mode rpc），不调 LLM。
  * 给 `lyu-acp` / `lyu-serve` 的 e2e 用，验证的是传输层翻译，不是模型。
  *
- *   prompt → 回 response，然后流式吐 text_delta ×2 + 一次 tool 调用 + agent_settled
- *   abort  → 回 response，然后 agent_settled{aborted:true}
+ *   prompt        → 回 response，然后流式吐 text_delta ×2 + 一次 tool 调用 + agent_settled
+ *   abort         → 回 response，然后 agent_settled{aborted:true}
+ *   get_state     → { sessionId, sessionFile, sessionName, messageCount }
+ *   get_messages  → { messages: [...] }（固定的三条，给 session/load 重放用）
  *
  * FAKE_RPC_CONFIRM=1 时，turn 开头先发一条 extension_ui_request（method=confirm）等回话，
  * 拿到 `extension_ui_response` 才继续 —— 模拟 guard 的 ctx.ui.confirm。用户拒了就不跑工具。
@@ -18,6 +20,8 @@ const logFile = process.env.FAKE_RPC_LOG;
 function log(entry) {
 	if (logFile) appendFileSync(logFile, `${JSON.stringify(entry)}\n`);
 }
+
+const SESSION_ID = process.env.FAKE_RPC_SESSION_ID ?? "fake-session-1";
 
 function reply(id, command, data) {
 	if (id === undefined) return;
@@ -33,6 +37,9 @@ function emit(record) {
 /** requestId → resolve(confirmed) */
 const pendingConfirms = new Map();
 
+/** 会话里攒下来的消息（供 get_messages 返回） */
+const messages = [];
+
 function askConfirm(title, message) {
 	const id = `ui-${randomUUID()}`;
 	return new Promise((resolve) => {
@@ -41,10 +48,11 @@ function askConfirm(title, message) {
 	});
 }
 
-async function streamTurn() {
+async function streamTurn(promptText) {
 	await new Promise((resolve) => setTimeout(resolve, 10));
 	emit({ type: "agent_start" });
 	emit({ type: "turn_start" });
+	messages.push({ role: "user", content: [{ type: "text", text: promptText }] });
 
 	if (process.env.FAKE_RPC_CONFIRM === "1") {
 		const confirmed = await askConfirm("需要确认", "rm -rf /tmp/x 看起来危险");
@@ -68,9 +76,46 @@ async function streamTurn() {
 		isError: false,
 		durationMs: 3,
 	});
+	messages.push({
+		role: "assistant",
+		content: [
+			{ type: "text", text: "Hello world" },
+			{ type: "toolCall", id: "call_1", name: "bash", arguments: { command: "echo hi" } },
+		],
+	});
+	messages.push({
+		role: "toolResult",
+		toolCallId: "call_1",
+		toolName: "bash",
+		content: [{ type: "text", text: "hi" }],
+		isError: false,
+	});
 	emit({ type: "turn_end" });
 	emit({ type: "agent_settled", aborted: false });
 }
+
+log({ type: "__fake_argv", argv: process.argv.slice(2) });
+
+/** session/load 重放测试用的固定历史（含 user / assistant text+thinking+toolCall / toolResult）。 */
+const FIXED_HISTORY = [
+	{ role: "user", content: [{ type: "text", text: "上次问的问题" }] },
+	{
+		role: "assistant",
+		content: [
+			{ type: "thinking", thinking: "先看看 trace 怎么写的" },
+			{ type: "text", text: "上次的答案" },
+			{ type: "toolCall", id: "call_9", name: "read", arguments: { path: "a.ts" } },
+		],
+	},
+	{
+		role: "toolResult",
+		toolCallId: "call_9",
+		toolName: "read",
+		content: [{ type: "text", text: "文件内容" }],
+		isError: false,
+	},
+	{ role: "system", content: "系统提示词（重放时不该出现）" },
+];
 
 const rl = createInterface({ input: process.stdin });
 rl.on("line", (line) => {
@@ -95,7 +140,22 @@ rl.on("line", (line) => {
 
 	if (record.type === "prompt") {
 		reply(record.id, "prompt", { disposition: "started" });
-		void streamTurn();
+		void streamTurn(String(record.message ?? ""));
+		return;
+	}
+	if (record.type === "get_state") {
+		reply(record.id, "get_state", {
+			sessionId: SESSION_ID,
+			sessionFile: `/tmp/fake-sessions/${SESSION_ID}.jsonl`,
+			sessionName: "假会话",
+			messageCount: messages.length,
+		});
+		return;
+	}
+	if (record.type === "get_messages") {
+		// FAKE_RPC_HISTORY=1：不管真发过什么，都给一段固定历史（session/load 重放测试用）
+		const history = process.env.FAKE_RPC_HISTORY === "1" ? FIXED_HISTORY : messages;
+		reply(record.id, "get_messages", { messages: history });
 		return;
 	}
 	if (record.type === "abort") {

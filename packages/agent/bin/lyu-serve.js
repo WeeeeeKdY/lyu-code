@@ -7,7 +7,10 @@
  *
  * 端点：
  *   GET    /health                  → { ok: true }
- *   POST   /sessions                { cwd, model? } → { sessionId }
+ *   GET    /sessions                → { sessions: [{ sessionId, cwd, title, updatedAt }] }
+ *                                   （?cwd=<路径> 只看那个目录的）
+ *   POST   /sessions                { cwd, model? } → 201 { sessionId }
+ *                                   { sessionId } → 200 接管磁盘上的旧会话
  *   GET    /sessions/:id/events     → SSE（text/event-stream），每条事件一行 data
  *   POST   /sessions/:id/prompt     { text } → { accepted: true }
  *                                   （加 ?wait=1 则等这个 turn 结束，回 { stopReason }）
@@ -24,6 +27,7 @@
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { findSession, listSessions } from "./runtime/session-store.js";
 import { SessionRuntime } from "./runtime/session-runtime.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -96,11 +100,34 @@ const server = createServer(async (req, res) => {
 	}
 
 	// /sessions
+	if (parts[0] === "sessions" && parts.length === 1 && req.method === "GET") {
+		const cwd = url.searchParams.get("cwd") ?? undefined;
+		const sessions = listSessions({ cwd });
+		return json(res, 200, {
+			sessions: sessions.map((session) => ({
+				sessionId: session.sessionId,
+				cwd: session.cwd,
+				title: session.title ?? null,
+				updatedAt: session.updatedAt,
+			})),
+		});
+	}
+
 	if (parts[0] === "sessions" && parts.length === 1 && req.method === "POST") {
 		const body = await readBody(req);
 		if (body === null) return json(res, 400, { error: "body 不是 JSON" });
+		// 给 sessionId = 接管磁盘上的旧会话（对应 ACP 的 session/load）
+		if (typeof body.sessionId === "string" && body.sessionId) {
+			const found = findSession(body.sessionId);
+			if (!found) return json(res, 404, { error: `找不到会话：${body.sessionId}` });
+			const { sessionId } = await runtime.createSession({
+				cwd: found.cwd || body.cwd,
+				sessionPath: found.path,
+			});
+			return json(res, 200, { sessionId });
+		}
 		if (typeof body.cwd !== "string" || !body.cwd) return json(res, 400, { error: "缺 cwd" });
-		const { sessionId } = runtime.createSession({ cwd: body.cwd, model: body.model });
+		const { sessionId } = await runtime.createSession({ cwd: body.cwd, model: body.model });
 		return json(res, 201, { sessionId });
 	}
 

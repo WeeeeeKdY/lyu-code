@@ -65,7 +65,13 @@ export class RpcClient extends EventEmitter {
 		this.child.stderr.setEncoding("utf8");
 		this.child.stderr.on("data", (chunk) => this.emit("stderr", chunk));
 
-		this.child.on("error", (error) => this.#failAll(error));
+		this.child.on("error", (error) => {
+			// 标记 closed：否则后面再发 request 会往一个死进程的 stdin 写，而且永远等不到回话。
+			// （踩过：engine 的 cwd 不存在时 spawn 直接 ENOENT —— error 事件比 createSession
+			// 里的 get_state 请求还早，那时 pending 还是空的，请求就永远挂着了。）
+			this.closed = true;
+			this.#failAll(error);
+		});
 		this.child.on("exit", (code, signal) => {
 			this.splitter.flush();
 			this.closed = true;
@@ -101,12 +107,24 @@ export class RpcClient extends EventEmitter {
 		this.pending.clear();
 	}
 
-	/** 发一条命令，等它的 response。 */
-	request(type, payload = {}) {
+	/** 发一条命令，等它的 response。`timeoutMs` 给了就超时拒掉（引擎卡死时别无限等）。 */
+	request(type, payload = {}, { timeoutMs } = {}) {
 		if (this.closed) return Promise.reject(new Error("引擎已退出"));
 		const id = `lyu-${this.nextId++}`;
 		return new Promise((resolve, reject) => {
-			this.pending.set(id, { resolve, reject });
+			let timer;
+			const settle = (fn) => (value) => {
+				if (timer) clearTimeout(timer);
+				fn(value);
+			};
+			this.pending.set(id, { resolve: settle(resolve), reject: settle(reject) });
+			if (timeoutMs) {
+				timer = setTimeout(() => {
+					this.pending.delete(id);
+					reject(new Error(`命令 ${type} 超时（${timeoutMs}ms）`));
+				}, timeoutMs);
+				timer.unref?.();
+			}
 			this.child.stdin.write(`${JSON.stringify({ id, type, ...payload })}\n`);
 		});
 	}

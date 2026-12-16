@@ -1,0 +1,175 @@
+/**
+ * ACP 的 `session/list` + `session/load` 的 e2e：
+ * 在临时 agentDir 里造一个会话文件，用真 ACP 客户端走一遍 list → load → 重放历史。
+ *
+ *   node test/session-load.e2e.mjs
+ */
+
+import path from "node:path";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { Readable, Writable } from "node:stream";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { client, methods, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const acpBin = path.join(here, "..", "bin", "lyu-acp.js");
+const fakeEngine = path.join(here, "fake-rpc-engine.mjs");
+
+const SESSION_ID = "01a25a23-a157-71d8-ba4a-1851be4bda30";
+const PROJECT_CWD = mkdtempSync(path.join(tmpdir(), "lyu-session-load-proj-"));
+
+let failed = 0;
+function check(name, fn) {
+	try {
+		fn();
+		console.log(`  ✓ ${name}`);
+	} catch (error) {
+		failed += 1;
+		console.error(`  ✗ ${name}\n      ${error.message}`);
+	}
+}
+
+// ── 造一个会话文件：<agentDir>/sessions/<cwd 变形>/<ts>_<id>.jsonl ──
+const agentDir = mkdtempSync(path.join(tmpdir(), "lyu-agentdir-"));
+const sessionDir = path.join(agentDir, "sessions", `--${PROJECT_CWD.replace(/^\//, "").replace(/[/:]/g, "-")}--`);
+mkdirSync(sessionDir, { recursive: true });
+const sessionFile = path.join(sessionDir, `2026-12-10T01-02-03-000Z_${SESSION_ID}.jsonl`);
+writeFileSync(
+	sessionFile,
+	[
+		JSON.stringify({ type: "session", version: 3, id: SESSION_ID, timestamp: "2026-12-10T01:02:03.000Z", cwd: PROJECT_CWD }),
+		JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "2026-12-10T01:02:04.000Z", message: { role: "user", content: [{ type: "text", text: "第一句用户发言" }] } }),
+		JSON.stringify({ type: "session_info", id: "e2", parentId: "e1", timestamp: "2026-12-10T01:02:05.000Z", name: "我的旧会话" }),
+	].join("\n") + "\n",
+);
+
+// 第二份：首条用户消息前面塞一大块（超过读头窗口），标题不能因此丢掉
+const BIG_SESSION_ID = "01a25a23-bbbb-71d8-ba4a-1851be4bda31";
+writeFileSync(
+	path.join(sessionDir, `2026-12-11T01-02-03-000Z_${BIG_SESSION_ID}.jsonl`),
+	[
+		JSON.stringify({ type: "session", version: 3, id: BIG_SESSION_ID, timestamp: "2026-12-11T01:02:03.000Z", cwd: PROJECT_CWD }),
+		JSON.stringify({ type: "custom", id: "b1", parentId: null, customType: "big", data: { blob: "x".repeat(80 * 1024) } }),
+		JSON.stringify({ type: "message", id: "b2", parentId: "b1", message: { role: "user", content: [{ type: "text", text: "大文件里也找得到的第一句" }] } }),
+	].join("\n") + "\n",
+);
+
+const logFile = path.join(tmpdir(), `lyu-session-load-${process.pid}.log`);
+rmSync(logFile, { force: true });
+
+const child = spawn(process.execPath, [acpBin], {
+	env: {
+		...process.env,
+		LYU_ACP_ENGINE: fakeEngine,
+		LYU_CODING_AGENT_DIR: agentDir,
+		FAKE_RPC_SESSION_ID: SESSION_ID,
+		FAKE_RPC_HISTORY: "1",
+		FAKE_RPC_LOG: logFile,
+	},
+	stdio: ["pipe", "pipe", "pipe"],
+});
+child.stderr.on("data", (chunk) => process.stderr.write(chunk));
+
+const stream = ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout));
+const app = client({ name: "lyu-session-load-e2e" });
+const updates = [];
+app.onNotification(methods.client.session.update, ({ params }) => updates.push(params));
+
+try {
+	await app.connectWith(stream, async (ctx) => {
+		const init = await ctx.request(methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION });
+		check("initialize 声明了 loadSession 与 sessionCapabilities.list", () => {
+			if (init.agentCapabilities?.loadSession !== true) throw new Error("loadSession 不是 true");
+			if (!init.agentCapabilities?.sessionCapabilities?.list) throw new Error("缺 sessionCapabilities.list");
+		});
+
+		const listed = await ctx.request(methods.agent.session.list, { cwd: PROJECT_CWD });
+		check("session/list 按 cwd 列出会话（标题取 session_info 的名字）", () => {
+			if (listed.sessions.length !== 2) throw new Error(`列了 ${listed.sessions.length} 条`);
+			const s = listed.sessions.find((item) => item.sessionId === SESSION_ID);
+			if (!s) throw new Error("没列出目标会话");
+			if (s.cwd !== PROJECT_CWD) throw new Error(`cwd=${s.cwd}`);
+			if (s.title !== "我的旧会话") throw new Error(`title=${s.title}`);
+			if (!s.updatedAt) throw new Error("缺 updatedAt");
+		});
+
+		check("session/list 的标题能从大文件里扫出首条用户发言", () => {
+			const big = listed.sessions.find((item) => item.sessionId === BIG_SESSION_ID);
+			if (!big) throw new Error("没列出大文件那个会话");
+			if (big.title !== "大文件里也找得到的第一句") throw new Error(`title=${big.title}`);
+		});
+
+		const other = await ctx.request(methods.agent.session.list, { cwd: "/tmp/别的目录" });
+		check("session/list 的 cwd 过滤生效", () => {
+			if (other.sessions.length !== 0) throw new Error(`列了 ${other.sessions.length} 条`);
+		});
+
+		updates.length = 0;
+		await ctx.request(methods.agent.session.load, {
+			sessionId: SESSION_ID,
+			cwd: PROJECT_CWD,
+			mcpServers: [],
+		});
+
+		check("session/load 重放了用户发言", () => {
+			const text = updates
+				.filter((u) => u.update.sessionUpdate === "user_message_chunk")
+				.map((u) => u.update.content?.text ?? "")
+				.join("");
+			if (text !== "上次问的问题") throw new Error(`user 文本=${JSON.stringify(text)}`);
+		});
+
+		check("session/load 重放了助手文本与思考", () => {
+			const text = updates
+				.filter((u) => u.update.sessionUpdate === "agent_message_chunk")
+				.map((u) => u.update.content?.text ?? "")
+				.join("");
+			if (text !== "上次的答案") throw new Error(`assistant 文本=${JSON.stringify(text)}`);
+			if (!updates.some((u) => u.update.sessionUpdate === "agent_thought_chunk")) throw new Error("没重放 thinking");
+		});
+
+		check("session/load 重放了工具调用与结果", () => {
+			const call = updates.find((u) => u.update.sessionUpdate === "tool_call");
+			const result = updates.find((u) => u.update.sessionUpdate === "tool_call_update");
+			if (!call) throw new Error("没重放 tool_call");
+			if (call.update.toolCallId !== "call_9") throw new Error(`toolCallId=${call.update.toolCallId}`);
+			if (call.update.kind !== "read") throw new Error(`kind=${call.update.kind}`);
+			if (!result) throw new Error("没重放 tool_call_update");
+			if (result.update.status !== "completed") throw new Error(`status=${result.update.status}`);
+		});
+
+		check("重放不包含 system 消息", () => {
+			const serialized = JSON.stringify(updates);
+			if (serialized.includes("系统提示词")) throw new Error("system 内容被重放了");
+		});
+
+		check("重放用的 sessionId 是引擎那一侧的 id", () => {
+			if (!updates.every((u) => u.sessionId === SESSION_ID)) throw new Error("sessionId 对不上");
+		});
+	});
+
+	const log = readFileSync(logFile, "utf8");
+	const argvEntry = log.trim().split("\n").map((l) => JSON.parse(l)).find((l) => l.type === "__fake_argv");
+	check("引擎是带 --session <会话文件> 起的", () => {
+		const argv = argvEntry?.argv ?? [];
+		const index = argv.indexOf("--session");
+		if (index < 0) throw new Error(`argv=${JSON.stringify(argv)}`);
+		if (argv[index + 1] !== sessionFile) throw new Error(`--session 后面是 ${argv[index + 1]}`);
+	});
+} catch (error) {
+	failed += 1;
+	console.error(`\n❌ ${error?.message ?? error}`);
+} finally {
+	child.kill();
+	rmSync(logFile, { force: true });
+	rmSync(agentDir, { recursive: true, force: true });
+	rmSync(PROJECT_CWD, { recursive: true, force: true });
+}
+
+if (failed > 0) {
+	console.error(`\n❌ ${failed} 条没过`);
+	process.exit(1);
+}
+console.log("\n✅ session/list + session/load 全部通过");

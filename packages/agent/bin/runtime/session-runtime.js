@@ -101,15 +101,27 @@ export class SessionRuntime extends EventEmitter {
 
 	/**
 	 * 开一个 session（= 起一个 `lyu --mode rpc` 子进程）。
-	 * @param {{ cwd: string, model?: string, extraArgs?: string[] }} options
+	 *
+	 * **幂等对齐**：起完之后问一句 `get_state`，把引擎自己的 sessionId 拿过来当我们的 id。
+	 * 为什么：`session/list` 列的是磁盘上会话文件的 id（引擎的），`session/load` 也要按它对上；
+	 * 我们自己编一个 UUID 就和磁盘对不上了。引擎没起来/没回 sessionId 时保留临时 id。
+	 *
+	 * @param {{ cwd: string, model?: string, sessionPath?: string, extraArgs?: string[] }} options
+	 *   sessionPath：要接管的旧会话文件（`session/load` 用）
 	 */
-	createSession({ cwd, model, extraArgs = [] }) {
-		const sessionId = randomUUID();
-		const args = [...this.baseArgs, ...(model ? ["--model", model] : []), ...extraArgs];
+	async createSession({ cwd, model, sessionPath, extraArgs = [] }) {
+		const provisional = randomUUID();
+		const args = [
+			...this.baseArgs,
+			...(sessionPath ? ["--session", sessionPath] : []),
+			...(model ? ["--model", model] : []),
+			...extraArgs,
+		];
 		const client = new RpcClient({ entry: this.entry, args, cwd });
 
 		const session = {
-			id: sessionId,
+			/** 先给临时 id；拿到 get_state 的 sessionId 后会被换掉 */
+			id: provisional,
 			cwd,
 			client,
 			/** 单写者链：下一个 prompt 等上一个结束 */
@@ -128,7 +140,7 @@ export class SessionRuntime extends EventEmitter {
 			if (event.type === "permission_request") {
 				// 先登记再发事件：消费者拿到事件就可以立刻回话。
 				const timer = setTimeout(() => {
-					this.#answerPermission(session, sessionId, event.requestId, false, true);
+					this.#answerPermission(session, event.requestId, false, true);
 				}, PERMISSION_TIMEOUT_MS);
 				timer.unref?.();
 				session.pendingPermissions.set(event.requestId, { timer });
@@ -143,22 +155,51 @@ export class SessionRuntime extends EventEmitter {
 				session.busy = false;
 				settle?.(event.stopReason);
 			}
-			this.emit("event", { sessionId, ...event });
+			this.emit("event", { sessionId: session.id, ...event });
 		});
-		client.on("stderr", (text) => this.emit("event", { sessionId, type: "stderr", text }));
+		client.on("stderr", (text) => this.emit("event", { sessionId: session.id, type: "stderr", text }));
 		client.on("exit", ({ code, signal }) => {
 			for (const { timer } of session.pendingPermissions.values()) clearTimeout(timer);
 			session.pendingPermissions.clear();
 			const settle = session.onSettled;
 			session.onSettled = null;
 			settle?.(signal ? "cancelled" : "end_turn");
-			this.sessions.delete(sessionId);
-			this.emit("event", { sessionId, type: "turn_done", stopReason: signal ? "cancelled" : "end_turn" });
-			this.emit("exit", { sessionId, code, signal });
+			this.sessions.delete(session.id);
+			this.emit("event", {
+				sessionId: session.id,
+				type: "turn_done",
+				stopReason: signal ? "cancelled" : "end_turn",
+			});
+			this.emit("exit", { sessionId: session.id, code, signal });
 		});
 
-		this.sessions.set(sessionId, session);
-		return { sessionId, cwd };
+		this.sessions.set(session.id, session);
+
+		// 把引擎自己的 sessionId 拿过来当我们的 id（与磁盘上的会话、session/list 对得上）
+		// 给超时：引擎卡死/起不来时别把 session/new 一起拖死
+		try {
+			const state = await client.request("get_state", {}, { timeoutMs: 15_000 });
+			const engineId = typeof state?.sessionId === "string" ? state.sessionId : "";
+			if (engineId && engineId !== session.id) {
+				this.sessions.delete(session.id);
+				session.id = engineId;
+				this.sessions.set(session.id, session);
+			}
+			session.sessionFile = typeof state?.sessionFile === "string" ? state.sessionFile : undefined;
+			session.title = typeof state?.sessionName === "string" ? state.sessionName : undefined;
+		} catch {
+			// 引擎没回 get_state（假引擎/启动失败）：保留临时 id，不影响后续
+		}
+
+		return { sessionId: session.id, cwd };
+	}
+
+	/** 读历史消息（`session/load` 重放用）。 */
+	async messages(sessionId) {
+		const session = this.sessions.get(sessionId);
+		if (!session) throw new Error(`没有这个会话：${sessionId}`);
+		const data = await session.client.request("get_messages", {});
+		return Array.isArray(data?.messages) ? data.messages : [];
 	}
 
 	/**
@@ -211,10 +252,10 @@ export class SessionRuntime extends EventEmitter {
 	respondPermission(sessionId, requestId, confirmed) {
 		const session = this.sessions.get(sessionId);
 		if (!session) return false;
-		return this.#answerPermission(session, sessionId, requestId, confirmed === true, false);
+		return this.#answerPermission(session, requestId, confirmed === true, false);
 	}
 
-	#answerPermission(session, sessionId, requestId, confirmed, timedOut) {
+	#answerPermission(session, requestId, confirmed, timedOut) {
 		const pending = session.pendingPermissions.get(requestId);
 		if (!pending) return false;
 		clearTimeout(pending.timer);
@@ -222,7 +263,13 @@ export class SessionRuntime extends EventEmitter {
 		if (!session.client.closed) {
 			session.client.notify("extension_ui_response", { id: requestId, confirmed });
 		}
-		this.emit("event", { sessionId, type: "permission_result", requestId, confirmed, timedOut });
+		this.emit("event", {
+			sessionId: session.id,
+			type: "permission_result",
+			requestId,
+			confirmed,
+			timedOut,
+		});
 		return true;
 	}
 

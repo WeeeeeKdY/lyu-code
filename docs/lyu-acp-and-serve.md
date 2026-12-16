@@ -41,7 +41,9 @@ lyu acp                      # 引擎参数原样透传
 lyu acp --model gpt-6.2-sol
 ```
 
-ACP 方法：`initialize` / `session/new` / `session/prompt` / `session/cancel`。
+ACP 方法：`initialize` / `session/new` / `session/list` / `session/load` / `session/prompt` / `session/cancel`。
+
+`initialize` 声明 `loadSession: true` 与 `sessionCapabilities: { list: {} }`。
 事件映射：
 
 | 引擎事件 | ACP `session/update` |
@@ -60,7 +62,8 @@ lyu serve --port 8790 --host 127.0.0.1     # 默认 8790 / 127.0.0.1
 | 端点 | 说明 |
 |---|---|
 | `GET /health` | `{ ok: true }` |
-| `POST /sessions` `{ cwd, model? }` | → `{ sessionId }` |
+| `GET /sessions` | → `{ sessions: [{ sessionId, cwd, title, updatedAt }] }`（`?cwd=` 只看那个目录） |
+| `POST /sessions` `{ cwd, model? }` | → `201 { sessionId }`；给 `{ sessionId }` 则接管磁盘上的旧会话 → `200` |
 | `GET /sessions/:id/events` | SSE，`event: <type>` + `data: <标准事件 JSON>` |
 | `POST /sessions/:id/prompt` `{ text }` | → `202 { accepted: true }`；加 `?wait=1` 则等 turn 结束回 `{ stopReason }` |
 | `POST /sessions/:id/cancel` | 打断当前 turn |
@@ -89,6 +92,26 @@ lyu serve --port 8790 --host 127.0.0.1     # 默认 8790 / 127.0.0.1
 写操作的范围由 guard 决定（`PI_GUARD_WRITE_SCOPE=cwd` 时只放行会话目录 + `guard.json` 的 `allowWrite`；
 否则只在写凭据类敏感文件时问）。默认 `any`：headless 下「写哪儿都要问」等于什么都做不了。
 
+## 历史会话：`session/list` + `session/load`
+
+引擎没有「列出会话」的 RPC 命令 —— 会话就是磁盘上的 jsonl：
+
+```
+<agentDir>/sessions/<cwd 变形>/<ISO 时间>_<sessionId>.jsonl
+```
+（首行 header 给 `id` / `cwd` / `timestamp`；`session_info` 条目是用户在 TUI 里改过的名字）
+
+- `bin/runtime/session-store.js` 只读**头尾**两段：头拿 header，尾找 `session_info`；
+  没有名字就用第一条用户发言当标题（**按块往后扫**，最多 512KB —— 首条消息前面可能有很长一条，
+  固定 32KB 头窗口会把那一行截断，JSON 解不开就没标题了，这是实测踩到的）。
+- `session/load` → 找到文件 → 起引擎时带 `--session <文件>` → `get_messages` 取历史 →
+  逐条 `connection.client.notify(session/update, ...)` 重放（user / agent 文本 / thinking / tool_call / tool_call_update）。
+  只重放「做过什么」，system / bashExecution / custom 跳过（硬映射会让客户端渲染错位）。
+- 我们的 sessionId **就是引擎的 sessionId**：`createSession()` 起完引擎先问一句 `get_state`
+  拿 `sessionId` / `sessionFile` / `sessionName`（15s 超时），拿不到才用临时 UUID。
+  不这样做的话 `session/list` 列出来的 id 和 `session/load` 传入的 id 对不上。
+- 注意：引擎是**第一次落消息才写 jsonl** —— 刚 `session/new` 完还没说话的会话不会出现在 `list` 里。
+
 ## 测试
 
 不需要 LLM（假引擎 `test/fake-rpc-engine.mjs` 只说 RPC 协议）：
@@ -97,11 +120,12 @@ lyu serve --port 8790 --host 127.0.0.1     # 默认 8790 / 127.0.0.1
 cd packages/agent
 node test/token-estimate.test.mjs   # roadmap #2 的两条补丁
 node test/acp.e2e.mjs               # 用官方 ACP 客户端 SDK 走真协议（含审批 4 个场景）
-node test/serve.e2e.mjs             # HTTP + SSE（含审批）
+node test/serve.e2e.mjs             # HTTP + SSE（含审批、GET /sessions、404）
+node test/session-load.e2e.mjs      # session/list + session/load 重放（含大文件标题）
 ```
 
 ## 还没做的
 
-- **session/load、session/list**：ACP 侧只做了 new / prompt / cancel，历史会话还不能从编辑器里挂上来。
 - 审批只有 `allow_once` / `reject_once` 两个选项：没有「这次会话都允许」的会话级授权。
+- `session/delete` / `session/set_title` / `session/resume` 没做（只做了 list 与 load）。
 - 沙箱：guard 是**规则匹配**（危险命令 + 敏感文件 + 可选写作用域），不是 OS 级沙箱。
