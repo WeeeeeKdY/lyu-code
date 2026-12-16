@@ -128,7 +128,14 @@ export class SessionRuntime extends EventEmitter {
 			...(model ? ["--model", model] : []),
 			...extraArgs,
 		];
-		const client = new RpcClient({ entry: this.entry, args, cwd });
+		// 告诉引擎：这把会话锁由 runtime 写（serve/acp 的 SessionRuntime 有自己的锁 + 单写者队列），
+		// 引擎里的 sessions 扩展看到这个就不再自己写锁/开控制口了
+		const client = new RpcClient({
+			entry: this.entry,
+			args,
+			cwd,
+			env: { LYU_SESSION_LOCK_OWNER: "runtime" },
+		});
 
 		const session = {
 			/** 先给临时 id；拿到 get_state 的 sessionId 后会被换掉 */

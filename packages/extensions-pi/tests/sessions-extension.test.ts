@@ -8,7 +8,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetAgentDirCache } from "../src/agent-dir.ts";
@@ -184,6 +184,82 @@ try {
 	else process.env[ENV_KEY] = originalEnv;
 	resetAgentDirCache();
 	rmSync(agentRoot, { recursive: true, force: true });
+}
+
+
+// ---------------------------------------------- 引擎自持会话：写锁（带 controlPort）+ 控制口
+
+{
+	const projDir = join(agentRoot, "sessions", "proj");
+	const sessionFile = join(projDir, `2026-12-18T00-00-00-000Z_${sidA}.jsonl`);
+	mkdirSync(projDir, { recursive: true });
+	writeFileSync(
+		sessionFile,
+		`${JSON.stringify({ type: "session", version: 3, id: sidA, timestamp: "2026-12-18T00:00:00.000Z", cwd: projA })}\n`,
+	);
+	const sent: Array<[string, unknown]> = [];
+	const hooks2 = new Map<string, any>();
+	sessionsExtension({
+		registerTool: () => {},
+		registerCommand: () => {},
+		on: (event: string, handler: any) => hooks2.set(event, handler),
+		sendUserMessage: (text: string, options?: unknown) => sent.push([text, options]),
+	});
+	const ctx = {
+		cwd: projA,
+		hasUI: false,
+		sessionManager: { getSessionId: () => sidA, getSessionFile: () => sessionFile },
+	};
+
+	await hooks2.get("session_start")({}, ctx);
+	const lockPath = `${sessionFile}.lock`;
+	const lock = JSON.parse(readFileSync(lockPath, "utf-8")) as { pid: number; controlPort?: number };
+	check("session_start 写了锁，且锁里带 controlPort", () => {
+		assert.equal(lock.pid, process.pid);
+		assert.equal(typeof lock.controlPort, "number");
+		assert.ok((lock.controlPort ?? 0) > 0);
+	});
+
+	const response = await fetch(`http://127.0.0.1:${lock.controlPort}/message`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ text: "立刻进这个会话" }),
+	});
+	check("POST /message 立刻交到 sendUserMessage", () => {
+		assert.equal(response.status, 202);
+		assert.equal(sent.length, 1);
+		assert.equal(sent[0][0], "立刻进这个会话");
+	});
+
+	const bad = await fetch(`http://127.0.0.1:${lock.controlPort}/message`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ text: "   " }),
+	});
+	check("空消息 400，且不会再交一遍", () => {
+		assert.equal(bad.status, 400);
+		assert.equal(sent.length, 1);
+	});
+
+	await hooks2.get("session_shutdown")({});
+	check("session_shutdown 删掉自己那把锁", () => {
+		assert.equal(existsSync(lockPath), false);
+	});
+
+	// 传输层（serve/acp）起的引擎：runtime 自己写锁，扩展不插手
+	const hooks3 = new Map<string, any>();
+	sessionsExtension({
+		registerTool: () => {},
+		registerCommand: () => {},
+		on: (event: string, handler: any) => hooks3.set(event, handler),
+		sendUserMessage: () => {},
+	});
+	process.env.LYU_SESSION_LOCK_OWNER = "runtime";
+	await hooks3.get("session_start")({}, ctx);
+	delete process.env.LYU_SESSION_LOCK_OWNER;
+	check("runtime 持有时扩展不写锁（不跟 serve 抢）", () => {
+		assert.equal(existsSync(lockPath), false);
+	});
 }
 
 if (failed > 0) {

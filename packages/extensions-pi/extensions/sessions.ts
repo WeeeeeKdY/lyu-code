@@ -16,6 +16,9 @@
  */
 
 import { resolve } from "node:path";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { createServer } from "node:http";
 import { Type } from "typebox";
 import { askDepth, askSession, MAX_ASK_DEPTH } from "../src/sessions/ask.ts";
 import { formatMails, sendMail, takePending } from "../src/sessions/mailbox.ts";
@@ -52,16 +55,154 @@ function clip(text: string, max: number): string {
 	return text.length > max ? `${text.slice(0, max)}…（已截断）` : text;
 }
 
+
+/** 传输层（lux serve / lux acp）起的引擎：会话的锁归它写，扩展不碰。 */
+function runtimeOwnsLock(): boolean {
+	return (
+		process.env.LUX_SESSION_LOCK_OWNER === "runtime" || process.env.LYU_SESSION_LOCK_OWNER === "runtime"
+	);
+}
+
+function lockFilePath(sessionFile: string): string {
+	return `${sessionFile}.lock`;
+}
+
+/** 锁里活着的持有者 pid；没有/陈旧/坏文件 → null。 */
+function readLiveLockPid(sessionFile: string): number | null {
+	try {
+		const parsed = JSON.parse(readFileSync(lockFilePath(sessionFile), "utf-8")) as { pid?: unknown };
+		const pid = typeof parsed?.pid === "number" ? parsed.pid : null;
+		if (pid === null) return null;
+		try {
+			process.kill(pid, 0);
+			return pid;
+		} catch (error) {
+			return (error as NodeJS.ErrnoException)?.code === "EPERM" ? pid : null;
+		}
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * 引擎自己持有会话时写锁（带控制口端口）：别的进程就能看出「这个会话有人在写」，
+ * 并且知道往哪个端口发消息能立刻进来。
+ */
+function claimEngineLock(sessionFile: string, sessionId: string, controlPort: number | null): void {
+	try {
+		const holder = readLiveLockPid(sessionFile);
+		if (holder !== null && holder !== process.pid) return; // 别人的锁，不抢
+		// 新会话第一次落消息才建目录 —— 不先建，写锁会 ENOENT（被 catch 吞掉，锁就没了）
+		mkdirSync(dirname(lockFilePath(sessionFile)), { recursive: true, mode: 0o700 });
+		writeFileSync(
+			lockFilePath(sessionFile),
+			JSON.stringify({
+				pid: process.pid,
+				sessionId,
+				startedAt: new Date().toISOString(),
+				source: "engine",
+				...(controlPort !== null ? { controlPort } : {}),
+			}),
+			{ mode: 0o600 },
+		);
+	} catch {
+		/* 锁是保护不是准入，写不进去也照跑 */
+	}
+}
+
+function releaseEngineLock(sessionFile: string): void {
+	try {
+		const parsed = JSON.parse(readFileSync(lockFilePath(sessionFile), "utf-8")) as { pid?: unknown };
+		if (parsed?.pid !== process.pid) return; // 只删自己那份
+		rmSync(lockFilePath(sessionFile), { force: true });
+	} catch {
+		/* 没文件就算了 */
+	}
+}
+
+/** 只监听 127.0.0.1 的临时端口：POST /message {text} → 交给回调，立刻进这个会话。 */
+function startControlServer(onMessage: (text: string) => void): Promise<{ port: number; close: () => void } | null> {
+	return new Promise((resolve) => {
+		try {
+			const server = createServer((req, res) => {
+				if (req.method !== "POST" || (req.url ?? "").split("?")[0] !== "/message") {
+					res.writeHead(404).end();
+					return;
+				}
+				let body = "";
+				req.on("data", (chunk) => {
+					body += String(chunk);
+				});
+				req.on("end", () => {
+					try {
+						const parsed = JSON.parse(body || "{}") as { text?: unknown };
+						const text = String(parsed?.text ?? "").trim();
+						if (!text) {
+							res.writeHead(400).end();
+							return;
+						}
+						onMessage(text);
+						res.writeHead(202, { "content-type": "application/json" });
+						res.end(JSON.stringify({ ok: true }));
+					} catch {
+						res.writeHead(400).end();
+					}
+				});
+			});
+			server.on("error", () => resolve(null));
+			server.listen(0, "127.0.0.1", () => {
+				const address = server.address();
+				const port = typeof address === "object" && address ? address.port : 0;
+				if (!port) {
+					resolve(null);
+					return;
+				}
+				resolve({ port, close: () => server.close() });
+			});
+		} catch {
+			resolve(null);
+		}
+	});
+}
+
 export default function sessionsExtension(pi: any) {
-	/** 本会话 id（session_start 拿到）与「收到过第几跳的信」（防 A↔B 转圈） */
-	const state: { sessionId?: string; hop: number } = { hop: 0 };
+	/** 本会话 id / 会话文件（session_start 拿到）与「收到过第几跳的信」（防 A↔B 转圈） */
+	const state: { sessionId?: string; sessionFile?: string; hop: number } = { hop: 0 };
+	let controlServer: { port: number; close: () => void } | null = null;
 
 	pi.on("session_start", async (_event: any, ctx: any) => {
 		try {
 			state.sessionId = ctx?.sessionManager?.getSessionId?.();
+			state.sessionFile = ctx?.sessionManager?.getSessionFile?.() ?? undefined;
 			state.hop = 0;
 		} catch {
 			/* 拿不到就靠 ctx.sessionManager 现取 */
+		}
+		try {
+			// 传输层起的引擎由它自己写锁（它还要拿这把锁挡第二个写者）—— 扩展别插手
+			if (state.sessionFile && state.sessionId && !runtimeOwnsLock()) {
+				controlServer = await startControlServer((text) => {
+					// 立刻进来：空闲时起一轮，正在跑就插队（steer）
+					try {
+						pi.sendUserMessage?.(text);
+					} catch {
+						pi.sendUserMessage?.(text, { deliverAs: "steer" });
+					}
+				});
+				claimEngineLock(state.sessionFile, state.sessionId, controlServer?.port ?? null);
+			}
+		} catch {
+			/* 锁/控制口失败不该影响会话 */
+		}
+	});
+
+	pi.on("session_shutdown", async () => {
+		try {
+			controlServer?.close();
+			controlServer = null;
+			if (state.sessionFile && !runtimeOwnsLock()) releaseEngineLock(state.sessionFile);
+		} catch {
+			/* ignore */
 		}
 	});
 
