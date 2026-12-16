@@ -20,19 +20,31 @@
  *                                   （回答 SSE 里的 permission_request；always=本次会话都允许）
  *   DELETE /sessions/:id            → { ok: true }（停掉会话进程；?history=1 连会话文件一起删）
  *
+ * 另外把**同一套 ACP 方法**挂在 `/acp` 上（Streamable HTTP + WebSocket）：
+ * 编辑器/客户端连上来就能用 session/list、session/load、session/prompt 这一整套，
+ * 而且看到的是**这个服务里（以及磁盘上）的全部会话**，不用自己再起一个子进程。
+ *   POST/GET/DELETE /acp            → ACP over Streamable HTTP
+ *   ws://host:port/acp              → ACP over WebSocket
+ *
  * 环境变量：
  *   LYU_SERVE_PORT   监听端口（默认 8790）
  *   LYU_SERVE_HOST   监听地址（默认 127.0.0.1；要开放出去得自己设）
  */
 
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createNodeHttpHandler, createNodeWebSocketUpgradeHandler } from "@agentclientprotocol/sdk/experimental/node";
+import { AcpServer } from "@agentclientprotocol/sdk/experimental/server";
+import { WebSocketServer } from "ws";
+import { createAcpAgent } from "./runtime/acp-agent.js";
 import { activeLock, describeLock } from "./runtime/session-lock.js";
 import { appendSessionInfo, deleteSession, findSession, listSessions } from "./runtime/session-store.js";
 import { SessionRuntime } from "./runtime/session-runtime.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
+const pkg = createRequire(import.meta.url)("../package.json");
 
 function argValue(flag) {
 	const index = process.argv.indexOf(flag);
@@ -59,6 +71,26 @@ const runtime = new SessionRuntime({
 	entry: process.env.LYU_SERVE_ENGINE || join(here, "lyu.js"),
 	baseArgs: engineArgs(process.argv.slice(2)),
 });
+
+/**
+ * ACP 端点：每个客户端连接一个独立的 acp-agent（各自往自己的连接推通知），
+ * 但它们共享同一个 SessionRuntime —— 也就是共享同一批会话进程与单写者队列。
+ */
+const acpServer = new AcpServer({
+	createAgent: () => {
+		const { app, attach } = createAcpAgent({ runtime, version: pkg.version });
+		return {
+			connect(stream) {
+				const connection = app.connect(stream);
+				attach(connection);
+				return connection;
+			},
+		};
+	},
+});
+const handleAcpHttp = createNodeHttpHandler(acpServer);
+const acpWebSockets = new WebSocketServer({ noServer: true });
+const handleAcpUpgrade = createNodeWebSocketUpgradeHandler(acpServer, acpWebSockets);
 
 /** sessionId → Set<res>：SSE 订阅者 */
 const subscribers = new Map();
@@ -96,6 +128,12 @@ async function readBody(req) {
 const server = createServer(async (req, res) => {
 	const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
 	const parts = url.pathname.split("/").filter(Boolean);
+
+	// ACP over Streamable HTTP（/acp）。WebSocket 走下面的 upgrade。
+	if (url.pathname === "/acp" || url.pathname.startsWith("/acp/")) {
+		handleAcpHttp(req, res);
+		return;
+	}
 
 	if (req.method === "GET" && url.pathname === "/health") {
 		return json(res, 200, { ok: true });
@@ -240,6 +278,16 @@ const server = createServer(async (req, res) => {
 	return json(res, 404, { error: "not found" });
 });
 
+// ACP over WebSocket：只接 /acp，别的升级请求直接掐掉
+server.on("upgrade", (req, socket, head) => {
+	const path = (req.url ?? "").split("?")[0];
+	if (path !== "/acp" && !path.startsWith("/acp/")) {
+		socket.destroy();
+		return;
+	}
+	handleAcpUpgrade(req, socket, head);
+});
+
 server.listen(port, host, () => {
-	console.log(`[lyu serve] http://${host}:${port}  （SSE: /sessions/:id/events）`);
+	console.log(`[lyu serve] http://${host}:${port}  （REST+SSE，ACP: /acp 与 ws://${host}:${port}/acp）`);
 });

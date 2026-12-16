@@ -71,6 +71,8 @@ lyu serve --port 8790 --host 127.0.0.1     # 默认 8790 / 127.0.0.1
 | `POST /sessions/:id/cancel` | 打断当前 turn |
 | `POST /sessions/:id/permission` `{ requestId, confirmed }` | 回答 SSE 里的 `permission_request`；已经答过/超时 → `409` |
 | `DELETE /sessions/:id` | 停会话、杀引擎子进程（**不动磁盘文件**）；加 `?history=1` 连会话文件一起删（不可逆） |
+| `POST/GET/DELETE /acp` | **ACP over Streamable HTTP**（同一套 `session/*` 方法） |
+| `ws://host:port/acp` | **ACP over WebSocket**（同上） |
 
 ### 审批（guard 的 ask 级操作）
 
@@ -131,6 +133,27 @@ lyu serve --port 8790 --host 127.0.0.1     # 默认 8790 / 127.0.0.1
 `session/delete` 服务端对不存在的会话回 `-32002`，但 ACP 客户端 SDK 把它**当成功**处理
 （「删一个本来就不存在的会话，结果状态一样」），所以客户端侧不会再抛。
 
+## 一个 `lyu serve`，两种协议：ACP over HTTP / WebSocket
+
+`lyu serve` 除了 REST + SSE，还在 `/acp` 上挂了**完整的 ACP**（用 SDK 的
+`AcpServer` + `createNodeHttpHandler` / `createNodeWebSocketUpgradeHandler`）。
+
+意义：ACP 本来是「每个客户端各起一个 `lyu acp` 子进程」。挂到 `lyu serve` 上之后，
+编辑器连的是**一个常驻服务** —— 一次 `session/list` 看到的就是磁盘上的全部会话（跨目录），
+随口 `session/load` 接上，不用自己起进程。
+
+- 每个客户端连接一个独立的 acp-agent（各自往自己的连接推通知），但**共享同一个
+  `SessionRuntime`** —— 也就是同一批会话进程 + 单写者队列
+- 连接断开时把 `runtime.on("event")` 的监听器拆掉（不然多连接会越堆越多）
+- 非 `/acp` 的 WebSocket 升级请求直接 `socket.destroy()`
+- 依赖：多了 `ws`（服务端 WebSocket 实现；ACP SDK 只带客户端那半边）
+
+```js
+// 客户端连线示例（SDK 自带客户端流）
+import { createWebSocketStream } from "@agentclientprotocol/sdk/experimental/ws-client";
+import { createHttpStream } from "@agentclientprotocol/sdk/experimental/http-client";
+```
+
 ## 会话占用（单写者声明）
 
 引擎的 session-manager **没有锁** —— 同一份 jsonl 可以被两个进程同时追加写（上下文树会交错）。
@@ -153,6 +176,7 @@ cd packages/agent
 node test/token-estimate.test.mjs   # roadmap #2 的两条补丁
 node test/acp.e2e.mjs               # 用官方 ACP 客户端 SDK 走真协议（含审批 4 个场景）
 node test/serve.e2e.mjs             # HTTP + SSE（含审批、GET /sessions、404、409 占用）
+node test/acp-serve.e2e.mjs         # ACP over HTTP + WebSocket（连 /acp 走完 initialize/prompt）
 node test/session-lock.test.mjs     # 会话占用声明（claim / 陈旧锁 / 只删自己那份）
 node test/session-load.e2e.mjs      # session/list/load/resume/set_title/delete（含大文件标题、占用拒载）
 ```

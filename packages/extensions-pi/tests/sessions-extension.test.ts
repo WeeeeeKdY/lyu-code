@@ -31,6 +31,7 @@ const projA = "/tmp/proj-a";
 const projB = "/tmp/proj-b";
 const sidA = "01a27aaa-1111-2222-3333-444455556666";
 const sidB = "01a27bbb-1111-2222-3333-444455556667";
+const sidC = "01a27ccc-1111-2222-3333-444455556668";
 
 function writeSession(cwd: string, id: string, text: string): string {
 	const dir = join(agentRoot, "sessions", `--${cwd.replace(/^\//, "").replace(/[/:]/g, "-")}--`);
@@ -51,25 +52,38 @@ process.env[ENV_KEY] = agentRoot;
 resetAgentDirCache();
 const fileA = writeSession(projA, sidA, "A 的第一句");
 writeSession(projB, sidB, "B 的第一句");
+writeSession(projA, sidC, "C 的第一句");
 
 const tools = new Map<string, any>();
 const commands = new Map<string, any>();
+const hooks = new Map<string, any>();
 sessionsExtension({
 	registerTool: (def: any) => tools.set(def.name, def),
 	registerCommand: (name: string, def: any) => commands.set(name, def),
+	on: (event: string, handler: any) => hooks.set(event, handler),
 });
 
 try {
-	check("注册了三个工具 + /sessions 命令", () => {
-		assert.deepEqual([...tools.keys()].sort(), ["ask_session", "list_sessions", "read_session"]);
+	check("注册了四个工具 + /sessions 命令", () => {
+		assert.deepEqual([...tools.keys()].sort(), [
+			"ask_session",
+			"list_sessions",
+			"read_session",
+			"send_session_message",
+		]);
 		assert.equal(commands.has("sessions"), true);
+	});
+
+	check("挂了 session_start / before_agent_start 两个 hook", () => {
+		assert.equal(typeof hooks.get("session_start"), "function");
+		assert.equal(typeof hooks.get("before_agent_start"), "function");
 	});
 
 	const ctx = { cwd: projA, hasUI: false };
 
 	const listed = await tools.get("list_sessions").execute("t1", {}, ctx);
 	check("list_sessions 列出其他会话并标出跨目录", () => {
-		assert.match(listed.content[0].text, /本机 2 个其他会话/);
+		assert.match(listed.content[0].text, /本机 3 个其他会话/);
 		assert.ok(listed.content[0].text.includes("跨目录"));
 	});
 
@@ -123,6 +137,39 @@ try {
 		assert.equal(deniedCross.isError, true);
 		assert.match(deniedCross.content[0].text, /用户拒绝跨目录提问/);
 		assert.match(confirmTitle, /ask-session-cross-cwd/);
+	});
+
+	// ---- 异步信件：before_agent_start 取信注入 / send_session_message 投信 ----
+
+	const selfCtx = { cwd: projA, hasUI: false, sessionManager: { getSessionId: () => sidA } };
+	await hooks.get("session_start")({}, selfCtx);
+
+	const sent = await tools.get("send_session_message").execute("m1", { session_id: sidC, message: "那边忙吗" }, selfCtx);
+	check("send_session_message 投进对方收件箱", () => {
+		assert.equal(sent.isError, undefined);
+		assert.match(sent.content[0].text, /收件箱/);
+	});
+
+	const injected = await hooks.get("before_agent_start")({}, selfCtx);
+	check("before_agent_start：自己的收件箱是空的就不注入", () => {
+		assert.equal(injected, undefined, "A 的收件箱是空的");
+	});
+
+	const injectedB = await hooks.get("before_agent_start")({}, { ...selfCtx, sessionManager: { getSessionId: () => sidC } });
+	check("C 醒着时收到信，注入成 session-mail 消息", () => {
+		assert.equal(injectedB?.message?.customType, "session-mail");
+		assert.match(injectedB.message.content, /那边忙吗/);
+		assert.match(injectedB.message.content, /别的会话发来的消息/);
+	});
+
+	const injectedAgain = await hooks.get("before_agent_start")({}, { ...selfCtx, sessionManager: { getSessionId: () => sidC } });
+	check("同一封信不会重复注入（已挪到 delivered）", () => {
+		assert.equal(injectedAgain, undefined);
+	});
+
+	const selfMail = await tools.get("send_session_message").execute("m2", { session_id: sidA, message: "自言自语" }, selfCtx);
+	check("send_session_message 拒绝给自己留言", () => {
+		assert.equal(selfMail.isError, true);
 	});
 
 	process.env.PI_SESSION_ASK_DEPTH = "2";

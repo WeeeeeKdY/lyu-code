@@ -270,7 +270,7 @@ export function createAcpAgent({ runtime, version }) {
 	});
 
 	// 标准事件 → session/update 通知；审批请求另走 session/request_permission
-	runtime.on("event", (event) => {
+	const onRuntimeEvent = (event) => {
 		if (event.type === "permission_request") {
 			void askClientPermission(event);
 			return;
@@ -282,7 +282,8 @@ export function createAcpAgent({ runtime, version }) {
 			.catch(() => {
 				// 客户端断开时通知会失败，不影响会话本身
 			});
-	});
+	};
+	runtime.on("event", onRuntimeEvent);
 
 	const PERMISSION_OPTIONS = [
 		{ optionId: "allow", name: "允许", kind: "allow_once" },
@@ -319,6 +320,16 @@ export function createAcpAgent({ runtime, version }) {
 		app,
 		attach(connection_) {
 			connection = connection_;
+			// 连接断了就把监听器拆了：AcpServer（HTTP/WS）下一个进程会开很多连接，
+			// 不拆就每个连接留一个 handler，还往死连接推通知。
+			try {
+				connection_?.closed?.then?.(() => {
+					runtime.off("event", onRuntimeEvent);
+					if (connection === connection_) connection = null;
+				});
+			} catch {
+				/* closed 不是 promise 就算了 */
+			}
 		},
 	};
 }

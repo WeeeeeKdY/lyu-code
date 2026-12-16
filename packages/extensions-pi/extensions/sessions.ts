@@ -18,6 +18,7 @@
 import { resolve } from "node:path";
 import { Type } from "typebox";
 import { askDepth, askSession, MAX_ASK_DEPTH } from "../src/sessions/ask.ts";
+import { formatMails, sendMail, takePending } from "../src/sessions/mailbox.ts";
 import { decideAsk } from "../src/sessions/policy.ts";
 import { findLocalSession, listLocalSessions, readRecentMessages, type SessionSummary } from "../src/sessions/scan.ts";
 
@@ -52,6 +53,41 @@ function clip(text: string, max: number): string {
 }
 
 export default function sessionsExtension(pi: any) {
+	/** 本会话 id（session_start 拿到）与「收到过第几跳的信」（防 A↔B 转圈） */
+	const state: { sessionId?: string; hop: number } = { hop: 0 };
+
+	pi.on("session_start", async (_event: any, ctx: any) => {
+		try {
+			state.sessionId = ctx?.sessionManager?.getSessionId?.();
+			state.hop = 0;
+		} catch {
+			/* 拿不到就靠 ctx.sessionManager 现取 */
+		}
+	});
+
+	// 异步信件：对方醒着的那一轮，把收件箱里的信交给它
+	pi.on("before_agent_start", async (_event: any, ctx: any) => {
+		try {
+			const ownId = ctx?.sessionManager?.getSessionId?.() ?? state.sessionId;
+			if (!ownId) return;
+			state.sessionId = ownId;
+			const mails = takePending(ownId, 5);
+			if (mails.length === 0) return;
+			for (const mail of mails) state.hop = Math.max(state.hop, mail.hop);
+			const block = formatMails(mails);
+			if (!block) return;
+			return {
+				message: {
+					customType: "session-mail",
+					content: block,
+					display: true,
+				},
+			};
+		} catch {
+			/* 邮递失败不要打断这一轮 */
+		}
+	});
+
 	pi.registerTool({
 		name: "list_sessions",
 		label: "列本机会话",
@@ -248,6 +284,97 @@ export default function sessionsExtension(pi: any) {
 			} catch (error) {
 				return {
 					content: [{ type: "text", text: `问会话出错：${error instanceof Error ? error.message : String(error)}` }],
+					isError: true,
+				};
+			}
+		},
+	});
+
+	pi.registerTool({
+		name: "send_session_message",
+		label: "给另一个会话留言",
+		description:
+			"把一条消息放进另一个会话的收件箱（**异步**，不等回复）。对方下次醒着（用户给它发消息、或它跑下一轮）时会看到这条消息。要立刻拿到回答就用 ask_session；只是通知/交办就用这个。",
+		promptSnippet: "send_session_message: 给另一个会话留言（异步，不等回复）",
+		parameters: Type.Object({
+			session_id: Type.String({ description: "对方会话 id（list_sessions 给的，短 id 也行）" }),
+			message: Type.String({ description: "要留的话；对方看不到当前会话，背景要写清" }),
+		}),
+		async execute(
+			_toolCallId: string,
+			params: { session_id: string; message: string },
+			ctx?: any,
+		) {
+			try {
+				const message = String(params?.message ?? "").trim();
+				if (!message) {
+					return { content: [{ type: "text", text: "没给要留的话。" }], isError: true };
+				}
+				const ownId = ctx?.sessionManager?.getSessionId?.() ?? state.sessionId;
+				const { session, problem } = resolveSession(String(params?.session_id ?? ""));
+				if (!session) {
+					return { content: [{ type: "text", text: problem ?? "找不到会话。" }], isError: true };
+				}
+				if (ownId && session.sessionId === ownId) {
+					return { content: [{ type: "text", text: "那就是本会话自己 —— 不用留言。" }], isError: true };
+				}
+
+				const hop = state.hop + 1;
+				if (hop > MAX_ASK_DEPTH) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `消息已经转手 ${state.hop} 次（上限 ${MAX_ASK_DEPTH}），再传下去会转圈。请在本会话里直接处理。`,
+							},
+						],
+						isError: true,
+					};
+				}
+
+				const ownCwd = String(ctx?.cwd ?? process.cwd());
+				if (resolve(session.cwd || "") !== resolve(ownCwd) && process.env.PI_SESSION_ASK_CROSS_CWD !== "1") {
+					const canAsk = ctx?.hasUI && typeof ctx.ui?.confirm === "function";
+					if (!canAsk) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: `会话 ${shortId(session.sessionId)} 在另一个目录（${session.cwd}），当前目录是 ${ownCwd}。默认只允许同目录 —— 要么让用户把 PI_SESSION_ASK_CROSS_CWD=1 打开，要么让用户自己说。`,
+								},
+							],
+							isError: true,
+						};
+					}
+					const approved = await ctx.ui.confirm(
+						"需要确认（send-session-cross-cwd）",
+						`要跨目录给会话 ${shortId(session.sessionId)}（${session.cwd}）留言吗？\n\n${clip(message, 300)}`,
+					);
+					if (!approved) {
+						return { content: [{ type: "text", text: "用户拒绝跨目录留言。" }], isError: true };
+					}
+				}
+
+				const sent = sendMail(session.sessionId, {
+					from: ownId ?? "unknown",
+					message,
+					hop,
+				});
+				if (!sent.ok) {
+					return { content: [{ type: "text", text: `没发出去：${sent.reason}` }], isError: true };
+				}
+				return {
+					content: [
+						{
+							type: "text",
+							text: `已放进会话 ${shortId(session.sessionId)} 的收件箱（异步）。它下次醒着时会看到 —— 现在没有回答。要立刻问就用 ask_session。`,
+						},
+					],
+					details: { sessionId: session.sessionId, mailId: sent.id, hop },
+				};
+			} catch (error) {
+				return {
+					content: [{ type: "text", text: `留言出错：${error instanceof Error ? error.message : String(error)}` }],
 					isError: true,
 				};
 			}

@@ -28,7 +28,7 @@
 		"vendor": "node scripts/vendor.mjs",
 		"brand-check": "node scripts/brand-check.mjs",
 		"prepack": "node scripts/vendor.mjs",
-		"test": "node test/token-estimate.test.mjs && node test/session-lock.test.mjs && node test/acp.e2e.mjs && node test/serve.e2e.mjs && node test/session-load.e2e.mjs"
+		"test": "node test/token-estimate.test.mjs && node test/session-lock.test.mjs && node test/acp.e2e.mjs && node test/serve.e2e.mjs && node test/acp-serve.e2e.mjs && node test/session-load.e2e.mjs"
 	},
 	"dependencies": {
 		"@agentclientprotocol/sdk": "^2.15.0",
@@ -54,6 +54,7 @@
 		"semver": "7.8.5",
 		"typebox": "1.3.27",
 		"undici": "8.12.3",
+		"ws": "^8.23.2",
 		"yaml": "2.9.0"
 	},
 	"engines": {

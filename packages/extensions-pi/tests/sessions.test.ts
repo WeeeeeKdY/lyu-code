@@ -5,11 +5,20 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetAgentDirCache } from "../src/agent-dir.ts";
 import { askDepth, askSession, buildAskArgs, engineInvocation, MAX_ASK_DEPTH } from "../src/sessions/ask.ts";
+import {
+	formatMails,
+	inboxDir,
+	listPending,
+	MAX_MAIL_CHARS,
+	MAX_PENDING,
+	sendMail,
+	takePending,
+} from "../src/sessions/mailbox.ts";
 import { decideAsk } from "../src/sessions/policy.ts";
 import {
 	findLocalSession,
@@ -293,6 +302,70 @@ if (failures > 0) {
 	process.exit(1);
 }
 console.log("sessions: all assertions passed");
+
+// ---------------------------------------------------------------- 异步信件（mailbox）
+
+{
+	const mailRoot = mkdtempSync(join(tmpdir(), "pi-sessions-mailbox-"));
+	process.env.LYU_CODING_AGENT_DIR = mailRoot;
+	resetAgentDirCache();
+	const target = "01a27dddd-1111-2222-3333-444455556670";
+
+	check("sendMail + listPending：写进去能读出来", () => {
+		const sent = sendMail(target, { from: sidA, message: "在吗，帮我看眼那个 trace 的实现" });
+		assert.equal(sent.ok, true);
+		const pending = listPending(target);
+		assert.equal(pending.length, 1);
+		assert.equal(pending[0].from, sidA);
+		assert.equal(pending[0].hop, 1);
+		assert.match(pending[0].message, /trace/);
+	});
+
+	check("takePending：取走并挪到 delivered，不再重复投", () => {
+		const mails = takePending(target, 5);
+		assert.equal(mails.length, 1);
+		assert.equal(listPending(target).length, 0, "取走后收件箱应清空");
+		const deliveredDir = join(inboxDir(target), "delivered");
+		assert.equal(readdirSync(deliveredDir).filter((f) => f.endsWith(".json")).length, 1);
+	});
+
+	check("sendMail：空信 / 太长的信都被拒", () => {
+		assert.equal(sendMail(target, { from: sidA, message: "   " }).ok, false);
+		const long = sendMail(target, { from: sidA, message: "字".repeat(MAX_MAIL_CHARS + 1) });
+		assert.equal(long.ok, false);
+		assert.match((long as { reason: string }).reason, /太长/);
+	});
+
+	check("sendMail：收件箱满了就拒收", () => {
+		for (let i = 0; i < MAX_PENDING; i += 1) {
+			sendMail(target, { from: sidA, message: `第 ${i} 封`, now: 1_000 + i });
+		}
+		const full = sendMail(target, { from: sidA, message: "再来一封" });
+		assert.equal(full.ok, false);
+		assert.match((full as { reason: string }).reason, /上限/);
+		takePending(target, MAX_PENDING);
+	});
+
+	check("formatMails：带来源、时间、跳数", () => {
+		const block = formatMails(
+			[
+				{ id: "1", from: "01a27aaaa-0000", fromTitle: "老会话", at: Date.now() - 5000, message: "帮我看看", hop: 1 },
+			],
+			Date.now(),
+		);
+		assert.match(block, /别的会话发来的消息/);
+		assert.match(block, /01a27aaa（老会话）/);
+		assert.match(block, /第 1 跳/);
+		assert.match(block, /帮我看看/);
+		assert.match(block, /send_session_message/, "要告诉模型怎么回信");
+		// 空数组 → 空字符串（调用方据此跳过注入）
+		assert.equal(formatMails([]), "");
+	});
+
+	delete process.env.LYU_CODING_AGENT_DIR;
+	resetAgentDirCache();
+	rmSync(mailRoot, { recursive: true, force: true });
+}
 
 // ---------------------------------------------------------------- 真起进程（stub 二进制，不需要模型）
 
