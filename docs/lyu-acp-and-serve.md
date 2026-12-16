@@ -1,4 +1,6 @@
-# `lyu acp` / `lyu serve` —— 两个传输层，一套 Runtime
+# `lyu acp` / `lyu serve`
+
+> 这份文档放在仓级 `docs/`：`packages/agent/docs/` 是 vendor 目录，`scripts/vendor.mjs` 每次都会整目录重写它。 —— 两个传输层，一套 Runtime
 
 引擎只有 `--mode text|json|rpc`。这两个命令是**包在 RPC 模式外面的薄传输层**，不是新的 agent：
 

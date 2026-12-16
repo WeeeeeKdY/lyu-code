@@ -218,6 +218,250 @@ const PATCHES = [
 			},
 		],
 	},
+	{
+		id: "usage-zero-input-untrusted",
+		kind: "policy",
+		why: "本地 relay（catpaw-anthropic-relay 之类）回的 usage 里 input/cacheRead/cacheWrite 全是 0、只有 output 非 0。上游 calculateContextTokens 走 totalTokens||input+output+… 得到 output 那几百 → 仍 > 0，于是被当成有效 usage 采信：上下文被算成几百 token，shouldCompact 永不触发。这里要求 prompt 侧（input+cacheRead+cacheWrite）> 0 才算有效 usage；prompt 侧为 0 就当没有 usage，退回按消息内容估算。LYU_TOKEN_FALLBACK=0 可退回上游行为",
+		patches: [
+			{
+				only: "core/compaction/compaction.js",
+				find: "calculateContextTokens(assistantMsg.usage) > 0) {",
+				replace: 'calculateContextTokens(assistantMsg.usage) > 0 && (process.env.LYU_TOKEN_FALLBACK === "0" || (assistantMsg.usage.input || 0) + (assistantMsg.usage.cacheRead || 0) + (assistantMsg.usage.cacheWrite || 0) > 0)) {',
+				required: true,
+				expect: 1,
+			},
+			{
+				only: "bundle/chunks/",
+				find: "calculateContextTokens(assistantMsg.usage)>0)return assistantMsg.usage",
+				replace: 'calculateContextTokens(assistantMsg.usage)>0&&(process.env.LYU_TOKEN_FALLBACK==="0"||assistantMsg.usage.input+(assistantMsg.usage.cacheRead||0)+(assistantMsg.usage.cacheWrite||0)>0))return assistantMsg.usage',
+				required: true,
+				expect: 1,
+			},
+		],
+	},
+	{
+		id: "cjk-token-estimate",
+		kind: "policy",
+		why: "本地估算（没有可信 usage 时的兜底）上游一律 chars/4，那是英文经验值：中文/日文/韩文约 1 token/字，直接除 4 把上下文低估 3–4 倍 —— 兜底估出的数偏小，压缩还是不触发。这里把 estimateTokens 换成 CJK 加权版：CJK 记 4 个字符权重、其余记 1，最后统一 /4（汉字≈1 token，英文仍是 4 字符≈1 token）。与上游的差别只在非 ASCII 文本上。LYU_TOKEN_FALLBACK=0 退回 chars/4",
+		patches: [
+			{
+				only: "core/compaction/compaction.js",
+				find: `function estimateTokens(message) {
+    let chars = 0;
+    switch (message.role) {
+        case "system": {
+            const system = message;
+            chars = estimateTextAndImageContentChars(system.content);
+            if (system.sections) {
+                for (const section of Object.values(system.sections)) {
+                    if (section)
+                        chars += section.length;
+                }
+            }
+            if (system.toolsAdded)
+                chars += JSON.stringify(system.toolsAdded).length;
+            return Math.ceil(chars / 4);
+        }
+        case "user": {
+            chars = estimateTextAndImageContentChars(message.content);
+            return Math.ceil(chars / 4);
+        }
+        case "assistant": {
+            const assistant = message;
+            for (const block of assistant.content) {
+                if (block.type === "text") {
+                    chars += block.text.length;
+                }
+                else if (block.type === "thinking") {
+                    chars += block.thinking.length;
+                }
+                else if (block.type === "toolCall") {
+                    chars += block.name.length + JSON.stringify(block.arguments).length;
+                }
+            }
+            return Math.ceil(chars / 4);
+        }
+        case "custom":
+        case "toolResult": {
+            chars = estimateTextAndImageContentChars(message.content);
+            return Math.ceil(chars / 4);
+        }
+        case "bashExecution": {
+            chars = message.command.length + message.output.length;
+            return Math.ceil(chars / 4);
+        }
+        case "branchSummary":
+        case "compactionSummary": {
+            chars = message.summary.length;
+            return Math.ceil(chars / 4);
+        }
+    }
+    return 0;
+}`,
+				replace: `function estimateTokens(message) {
+    // [lyu] CJK 加权字符计数。上游一律 chars/4（英文经验值）—— 中文/日文/韩文约 1 token/字，
+    // 直接除 4 会把上下文低估 3–4 倍。本地 relay 回的 usage 是 0 时全靠这个估算决定要不要压缩，
+    // 低估就等于永不压缩，直到 API 报 context 超长。
+    // 权重：CJK 记 4，其余记 1，最后统一 /4 —— 汉字≈1 token，英文 4 字符≈1 token。
+    const lyuWeight = (text) => {
+        if (!text)
+            return 0;
+        if (process.env.LYU_TOKEN_FALLBACK === "0")
+            return text.length;
+        let weight = 0;
+        for (let i = 0; i < text.length; i++) {
+            const code = text.charCodeAt(i);
+            if (code < 0x2e80) {
+                weight += 1;
+            }
+            else {
+                weight += 4;
+                if (code >= 0xd800 && code <= 0xdbff)
+                    i++;
+            }
+        }
+        return weight;
+    };
+    const lyuContentWeight = (content) => {
+        if (typeof content === "string")
+            return lyuWeight(content);
+        let weight = 0;
+        for (const block of content) {
+            if (block.type === "text" && block.text)
+                weight += lyuWeight(block.text);
+            else if (block.type === "image")
+                weight += ESTIMATED_IMAGE_CHARS;
+        }
+        return weight;
+    };
+    let chars = 0;
+    switch (message.role) {
+        case "system": {
+            const system = message;
+            chars = lyuContentWeight(system.content);
+            if (system.sections) {
+                for (const section of Object.values(system.sections)) {
+                    if (section)
+                        chars += lyuWeight(section);
+                }
+            }
+            if (system.toolsAdded)
+                chars += lyuWeight(JSON.stringify(system.toolsAdded));
+            return Math.ceil(chars / 4);
+        }
+        case "user":
+            return Math.ceil(lyuContentWeight(message.content) / 4);
+        case "assistant": {
+            const assistant = message;
+            for (const block of assistant.content) {
+                if (block.type === "text")
+                    chars += lyuWeight(block.text);
+                else if (block.type === "thinking")
+                    chars += lyuWeight(block.thinking);
+                else if (block.type === "toolCall")
+                    chars += lyuWeight(block.name) + lyuWeight(JSON.stringify(block.arguments));
+            }
+            return Math.ceil(chars / 4);
+        }
+        case "custom":
+        case "toolResult":
+            return Math.ceil(lyuContentWeight(message.content) / 4);
+        case "bashExecution":
+            return Math.ceil((lyuWeight(message.command) + lyuWeight(message.output)) / 4);
+        case "branchSummary":
+        case "compactionSummary":
+            return Math.ceil(lyuWeight(message.summary) / 4);
+    }
+    return 0;
+}`,
+				required: true,
+				expect: 1,
+			},
+			{
+				only: "bundle/chunks/",
+				find: `function estimateTokens(message){let chars=0;switch(message.role){case"system":{let system=message;if(chars=estimateTextAndImageContentChars(system.content),system.sections)for(let section of Object.values(system.sections))section&&(chars+=section.length);return system.toolsAdded&&(chars+=JSON.stringify(system.toolsAdded).length),Math.ceil(chars/4)}case"user":return chars=estimateTextAndImageContentChars(message.content),Math.ceil(chars/4);case"assistant":{let assistant=message;for(let block of assistant.content)block.type==="text"?chars+=block.text.length:block.type==="thinking"?chars+=block.thinking.length:block.type==="toolCall"&&(chars+=block.name.length+JSON.stringify(block.arguments).length);return Math.ceil(chars/4)}case"custom":case"toolResult":return chars=estimateTextAndImageContentChars(message.content),Math.ceil(chars/4);case"bashExecution":return chars=message.command.length+message.output.length,Math.ceil(chars/4);case"branchSummary":case"compactionSummary":return chars=message.summary.length,Math.ceil(chars/4)}return 0}`,
+				replace: `function estimateTokens(message) {
+    // [lyu] CJK 加权字符计数。上游一律 chars/4（英文经验值）—— 中文/日文/韩文约 1 token/字，
+    // 直接除 4 会把上下文低估 3–4 倍。本地 relay 回的 usage 是 0 时全靠这个估算决定要不要压缩，
+    // 低估就等于永不压缩，直到 API 报 context 超长。
+    // 权重：CJK 记 4，其余记 1，最后统一 /4 —— 汉字≈1 token，英文 4 字符≈1 token。
+    const lyuWeight = (text) => {
+        if (!text)
+            return 0;
+        if (process.env.LYU_TOKEN_FALLBACK === "0")
+            return text.length;
+        let weight = 0;
+        for (let i = 0; i < text.length; i++) {
+            const code = text.charCodeAt(i);
+            if (code < 0x2e80) {
+                weight += 1;
+            }
+            else {
+                weight += 4;
+                if (code >= 0xd800 && code <= 0xdbff)
+                    i++;
+            }
+        }
+        return weight;
+    };
+    const lyuContentWeight = (content) => {
+        if (typeof content === "string")
+            return lyuWeight(content);
+        let weight = 0;
+        for (const block of content) {
+            if (block.type === "text" && block.text)
+                weight += lyuWeight(block.text);
+            else if (block.type === "image")
+                weight += ESTIMATED_IMAGE_CHARS;
+        }
+        return weight;
+    };
+    let chars = 0;
+    switch (message.role) {
+        case "system": {
+            const system = message;
+            chars = lyuContentWeight(system.content);
+            if (system.sections) {
+                for (const section of Object.values(system.sections)) {
+                    if (section)
+                        chars += lyuWeight(section);
+                }
+            }
+            if (system.toolsAdded)
+                chars += lyuWeight(JSON.stringify(system.toolsAdded));
+            return Math.ceil(chars / 4);
+        }
+        case "user":
+            return Math.ceil(lyuContentWeight(message.content) / 4);
+        case "assistant": {
+            const assistant = message;
+            for (const block of assistant.content) {
+                if (block.type === "text")
+                    chars += lyuWeight(block.text);
+                else if (block.type === "thinking")
+                    chars += lyuWeight(block.thinking);
+                else if (block.type === "toolCall")
+                    chars += lyuWeight(block.name) + lyuWeight(JSON.stringify(block.arguments));
+            }
+            return Math.ceil(chars / 4);
+        }
+        case "custom":
+        case "toolResult":
+            return Math.ceil(lyuContentWeight(message.content) / 4);
+        case "bashExecution":
+            return Math.ceil((lyuWeight(message.command) + lyuWeight(message.output)) / 4);
+        case "branchSummary":
+        case "compactionSummary":
+            return Math.ceil(lyuWeight(message.summary) / 4);
+    }
+    return 0;
+}`,
+				required: true,
+				expect: 1,
+			},
+		],
+	},
+
 ];
 
 /** 把补丁表打到 dist 上。先全量核对命中数，全绿了才落盘 —— 不许写出半打补丁的树。 */

@@ -65,6 +65,10 @@ SOFTWARE.
 | 更新日志链接 | 「有新版本」提示链到 `pi.dev/changelog` | 链到本仓 releases | `LYU_CHANGELOG_URL` |
 | 下载提示 | 装不上更新时指向上游 `pi` 的 releases | 指向本仓 releases | `LYU_DOWNLOAD_URL` |
 | 安装脚本提示 | 提示里给的是 `curl -fsSL https://pi.dev/install.sh \| sh` | 指向本仓的安装说明 | 不支持 |
+| token 兜底估算（usage） | 只要 `calculateContextTokens(usage) > 0` 就采信这条 usage | prompt 侧（`input`+`cacheRead`+`cacheWrite`）为 0 的 usage 视为不可信，退回按消息内容估算 | `LYU_TOKEN_FALLBACK=0` |
+| token 兜底估算（字符→token） | 一律 `chars / 4`（英文经验值） | CJK 记 4 个字符权重、其余记 1，再统一 `/ 4`（汉字≈1 token，英文仍是 4 字符≈1 token） | `LYU_TOKEN_FALLBACK=0` |
+
+两条 token 补丁的来由：部分本地 relay（如 `catpaw-anthropic-relay`）回的 `input_tokens` 是 0、只有 `output_tokens` 非 0。上游 `calculateContextTokens` 走 `totalTokens || input + output + …`，算出的是 `output` 那几百，仍然 > 0 —— 于是被当成有效 usage 采信，上下文被算成几百 token，`shouldCompact` 永不触发。而它退回去的兜底估算又是 `chars / 4`，中文按这个口径会低估 3–4 倍，同样压不出来。两条合起来才成立：先不信那条 usage，再把兜底估算换算成中文口径。
 
 改发布源的实际效果：`lyu update` 不会再 `npm i -g` 把上游 `pi` 装回来。
 `lyu-code` 与上游包名不同，因此上游那套「先卸旧包再装新包」的分支也不会被触发；
