@@ -6,7 +6,7 @@
  */
 
 import path from "node:path";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { Readable, Writable } from "node:stream";
 import { spawn } from "node:child_process";
@@ -47,8 +47,9 @@ writeFileSync(
 
 // 第二份：首条用户消息前面塞一大块（超过读头窗口），标题不能因此丢掉
 const BIG_SESSION_ID = "01a25a23-bbbb-71d8-ba4a-1851be4bda31";
+const bigFile = path.join(sessionDir, `2026-12-11T01-02-03-000Z_${BIG_SESSION_ID}.jsonl`);
 writeFileSync(
-	path.join(sessionDir, `2026-12-11T01-02-03-000Z_${BIG_SESSION_ID}.jsonl`),
+	bigFile,
 	[
 		JSON.stringify({ type: "session", version: 3, id: BIG_SESSION_ID, timestamp: "2026-12-11T01:02:03.000Z", cwd: PROJECT_CWD }),
 		JSON.stringify({ type: "custom", id: "b1", parentId: null, customType: "big", data: { blob: "x".repeat(80 * 1024) } }),
@@ -85,6 +86,13 @@ try {
 			if (!init.agentCapabilities?.sessionCapabilities?.list) throw new Error("缺 sessionCapabilities.list");
 		});
 
+		check("initialize 声明了 resume / title / delete", () => {
+			const caps = init.agentCapabilities?.sessionCapabilities ?? {};
+			for (const key of ["resume", "title", "delete"]) {
+				if (!caps[key]) throw new Error(`缺 sessionCapabilities.${key}`);
+			}
+		});
+
 		const listed = await ctx.request(methods.agent.session.list, { cwd: PROJECT_CWD });
 		check("session/list 按 cwd 列出会话（标题取 session_info 的名字）", () => {
 			if (listed.sessions.length !== 2) throw new Error(`列了 ${listed.sessions.length} 条`);
@@ -104,6 +112,50 @@ try {
 		const other = await ctx.request(methods.agent.session.list, { cwd: "/tmp/别的目录" });
 		check("session/list 的 cwd 过滤生效", () => {
 			if (other.sessions.length !== 0) throw new Error(`列了 ${other.sessions.length} 条`);
+		});
+
+		// 改名：会话不在跑 → 往会话文件追加 session_info 行
+		const renamed = await ctx.request(methods.agent.session.setTitle, {
+			sessionId: BIG_SESSION_ID,
+			title: "  改过的名字  ",
+		});
+		check("session/set_title（不在跑）存下归一化后的标题", () => {
+			if (renamed.title !== "改过的名字") throw new Error(`title=${JSON.stringify(renamed.title)}`);
+		});
+		const listedAfterRename = await ctx.request(methods.agent.session.list, { cwd: PROJECT_CWD });
+		check("改名后 session/list 立刻看得到", () => {
+			const s = listedAfterRename.sessions.find((x) => x.sessionId === BIG_SESSION_ID);
+			if (s?.title !== "改过的名字") throw new Error(`title=${s?.title}`);
+		});
+		check("文件里多了一条 session_info 条目（带 id 与 parentId）", () => {
+			const entries = readFileSync(bigFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+			const info = entries.filter((e) => e.type === "session_info").pop();
+			if (info?.name !== "改过的名字") throw new Error(JSON.stringify(info));
+			if (!info.id) throw new Error("session_info 没有 id");
+			if (!info.parentId) throw new Error("session_info 没有 parentId");
+		});
+
+		let emptyTitleError = null;
+		try {
+			await ctx.request(methods.agent.session.setTitle, { sessionId: BIG_SESSION_ID, title: "   " });
+		} catch (error) {
+			emptyTitleError = error;
+		}
+		check("空标题 → 报错（-32602）", () => {
+			if (!emptyTitleError) throw new Error("没报错");
+			if (emptyTitleError.code !== undefined && emptyTitleError.code !== -32602) {
+				throw new Error(`code=${emptyTitleError.code} ${emptyTitleError.message}`);
+			}
+		});
+
+		let unknownTitleError = null;
+		try {
+			await ctx.request(methods.agent.session.setTitle, { sessionId: "没这个会话", title: "x" });
+		} catch (error) {
+			unknownTitleError = error;
+		}
+		check("给不存在的会话改名 → 报错", () => {
+			if (!unknownTitleError) throw new Error("没报错");
 		});
 
 		updates.length = 0;
@@ -147,6 +199,57 @@ try {
 
 		check("重放用的 sessionId 是引擎那一侧的 id", () => {
 			if (!updates.every((u) => u.sessionId === SESSION_ID)) throw new Error("sessionId 对不上");
+		});
+
+		// resume：接管旧会话但不重放历史
+		updates.length = 0;
+		await ctx.request(methods.agent.session.resume, {
+			sessionId: BIG_SESSION_ID,
+			cwd: PROJECT_CWD,
+			mcpServers: [],
+		});
+		check("session/resume 不重放历史", () => {
+			const replayed = updates.filter((u) =>
+				["user_message_chunk", "agent_message_chunk", "tool_call"].includes(u.update.sessionUpdate),
+			);
+			if (replayed.length !== 0) throw new Error(`重放了 ${replayed.length} 条`);
+		});
+
+		// 改名：会话在跑 → 走引擎的 set_session_name
+		const activeRename = await ctx.request(methods.agent.session.setTitle, {
+			sessionId: BIG_SESSION_ID,
+			title: "活跃会话改名",
+		});
+		check("session/set_title（在跑）走引擎 RPC set_session_name", () => {
+			if (activeRename.title !== "活跃会话改名") throw new Error(`title=${activeRename.title}`);
+			const log = readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+			const cmd = log.filter((l) => l.type === "set_session_name").pop();
+			if (!cmd) throw new Error("引擎没收到 set_session_name");
+			if (cmd.name !== "活跃会话改名") throw new Error(`name=${cmd.name}`);
+		});
+
+		// delete：在跑的会话要先停引擎再删文件
+		await ctx.request(methods.agent.session.delete, { sessionId: BIG_SESSION_ID });
+		check("session/delete 删掉了文件", () => {
+			if (existsSync(bigFile)) throw new Error("文件还在");
+		});
+		const listedAfterDelete = await ctx.request(methods.agent.session.list, { cwd: PROJECT_CWD });
+		check("删掉的会话不在 session/list 里了", () => {
+			if (listedAfterDelete.sessions.some((x) => x.sessionId === BIG_SESSION_ID)) {
+				throw new Error("还在 list 里");
+			}
+		});
+
+		// 服务端会回 -32002（session not found），但 ACP 客户端 SDK 对 session/delete 的
+		// -32002 按成功处理（「删一个本来就不存在的会话，结果状态一样」），所以这里不该炸。
+		let deleteMissingError = null;
+		try {
+			await ctx.request(methods.agent.session.delete, { sessionId: BIG_SESSION_ID });
+		} catch (error) {
+			deleteMissingError = error;
+		}
+		check("重复删同一个会话：客户端按成功处理（SDK 把 -32002 当成功）", () => {
+			if (deleteMissingError) throw new Error(`居然报错了：${deleteMissingError.message}`);
 		});
 	});
 

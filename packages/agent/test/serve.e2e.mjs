@@ -9,6 +9,8 @@
  */
 
 import path from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -278,6 +280,74 @@ console.log("\n场景 3：同一条规则连问两次，第一次回 always=true
 		await sse.close();
 	} finally {
 		child.kill();
+	}
+}
+
+// ── 场景 4：会话文件管理（title / history 删除）─────────────
+console.log("\n场景 4：会话文件管理（title / history 删除）");
+{
+	const agentDir = mkdtempSync(path.join(tmpdir(), "lyu-serve-agent-"));
+	const proj = mkdtempSync(path.join(tmpdir(), "lyu-serve-proj-"));
+	const sessionId = "01a25a23-dddd-71d8-ba4a-1851be4bda33";
+	const dir = path.join(agentDir, "sessions", `--${proj.replace(/^\//, "").replace(/[/:]/g, "-")}--`);
+	mkdirSync(dir, { recursive: true });
+	const file = path.join(dir, `2026-12-12T01-02-03-000Z_${sessionId}.jsonl`);
+	writeFileSync(
+		file,
+		[
+			JSON.stringify({ type: "session", version: 3, id: sessionId, timestamp: "2026-12-12T01:02:03.000Z", cwd: proj }),
+			JSON.stringify({ type: "message", id: "x1", parentId: null, message: { role: "user", content: [{ type: "text", text: "第一句" }] } }),
+		].join("\n") + "\n",
+	);
+
+	const port = 18600 + (process.pid % 2000);
+	const { base, child } = await startServer(port, { LYU_CODING_AGENT_DIR: agentDir });
+	try {
+		const listed = await (await fetch(`${base}/sessions`)).json();
+		check("GET /sessions 列出磁盘上的会话（标题取第一条用户发言）", () => {
+			const s = listed.sessions.find((x) => x.sessionId === sessionId);
+			if (!s) throw new Error("没列出目标会话");
+			if (s.title !== "第一句") throw new Error(`title=${s.title}`);
+		});
+
+		const titleRes = await fetch(`${base}/sessions/${sessionId}/title`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ title: "  改个名  " }),
+		});
+		const titleBody = await titleRes.json();
+		check("POST /sessions/:id/title（不在跑）存下归一化标题", () => {
+			if (titleBody.title !== "改个名") throw new Error(JSON.stringify(titleBody));
+		});
+
+		const emptyTitle = await fetch(`${base}/sessions/${sessionId}/title`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ title: "   " }),
+		});
+		check("空标题 → 400", () => {
+			if (emptyTitle.status !== 400) throw new Error(`status=${emptyTitle.status}`);
+		});
+
+		await fetch(`${base}/sessions/${sessionId}`, { method: "DELETE" });
+		check("DELETE /sessions/:id 默认只停进程，不动磁盘文件", () => {
+			if (!existsSync(file)) throw new Error("会话文件被删了");
+		});
+
+		const hardDelete = await fetch(`${base}/sessions/${sessionId}?history=1`, { method: "DELETE" });
+		check("DELETE ?history=1 删掉会话文件", () => {
+			if (hardDelete.status !== 200) throw new Error(`status=${hardDelete.status}`);
+			if (existsSync(file)) throw new Error("文件还在");
+		});
+
+		const listedAfter = await (await fetch(`${base}/sessions`)).json();
+		check("删掉的会话不在 GET /sessions 里了", () => {
+			if (listedAfter.sessions.some((x) => x.sessionId === sessionId)) throw new Error("还在列表里");
+		});
+	} finally {
+		child.kill();
+		rmSync(agentDir, { recursive: true, force: true });
+		rmSync(proj, { recursive: true, force: true });
 	}
 }
 

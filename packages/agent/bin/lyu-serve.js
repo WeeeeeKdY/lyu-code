@@ -15,9 +15,10 @@
  *   POST   /sessions/:id/prompt     { text } → { accepted: true }
  *                                   （加 ?wait=1 则等这个 turn 结束，回 { stopReason }）
  *   POST   /sessions/:id/cancel     → { ok: true }
+ *   POST   /sessions/:id/title      { title } → { title }（改名；不在跑的写 session_info 行）
  *   POST   /sessions/:id/permission { requestId, confirmed, always? } → { ok: true }
  *                                   （回答 SSE 里的 permission_request；always=本次会话都允许）
- *   DELETE /sessions/:id            → { ok: true }
+ *   DELETE /sessions/:id            → { ok: true }（停掉会话进程；?history=1 连会话文件一起删）
  *
  * 环境变量：
  *   LYU_SERVE_PORT   监听端口（默认 8790）
@@ -27,7 +28,7 @@
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { findSession, listSessions } from "./runtime/session-store.js";
+import { appendSessionInfo, deleteSession, findSession, listSessions } from "./runtime/session-store.js";
 import { SessionRuntime } from "./runtime/session-runtime.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -169,6 +170,23 @@ const server = createServer(async (req, res) => {
 			}
 		}
 
+		if (action === "title" && req.method === "POST") {
+			const body = await readBody(req);
+			if (body === null) return json(res, 400, { error: "body 不是 JSON" });
+			const title = String(body.title ?? "")
+				.replace(/\s+/g, " ")
+				.trim();
+			if (!title) return json(res, 400, { error: "标题不能为空" });
+			if (runtime.hasSession(id)) {
+				await runtime.setSessionName(id, title);
+				return json(res, 200, { title });
+			}
+			// 不在跑的会话：直接往会话文件追加 session_info
+			const stored = appendSessionInfo(id, title);
+			if (!stored) return json(res, 404, { error: `找不到会话：${id}` });
+			return json(res, 200, { title: stored });
+		}
+
 		if (action === "cancel" && req.method === "POST") {
 			await runtime.cancel(id);
 			return json(res, 200, { ok: true });
@@ -189,7 +207,15 @@ const server = createServer(async (req, res) => {
 	}
 
 	if (parts[0] === "sessions" && parts.length === 2 && req.method === "DELETE") {
-		runtime.disposeSession(parts[1]);
+		const id = parts[1];
+		// ?history=1：连会话文件一起删（不可逆）。不带参数只停进程 —— 会话还在磁盘上，下次还能 list/load。
+		if (url.searchParams.get("history") === "1") {
+			if (!findSession(id)) return json(res, 404, { error: `找不到会话：${id}` });
+			if (runtime.hasSession(id)) await runtime.disposeSessionAndWait(id);
+			if (!deleteSession(id)) return json(res, 404, { error: `删不掉会话文件：${id}` });
+			return json(res, 200, { ok: true, deleted: true });
+		}
+		runtime.disposeSession(id);
 		return json(res, 200, { ok: true });
 	}
 

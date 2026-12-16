@@ -21,7 +21,17 @@ function log(entry) {
 	if (logFile) appendFileSync(logFile, `${JSON.stringify(entry)}\n`);
 }
 
-const SESSION_ID = process.env.FAKE_RPC_SESSION_ID ?? "fake-session-1";
+/** 带 --session <文件> 时按文件名推 sessionId（`<ts>_<id>.jsonl`），与真引擎一致；否则用环境变量里的。 */
+function sessionIdFromArgv(argv) {
+	const index = argv.indexOf("--session");
+	if (index < 0) return null;
+	const base = String(argv[index + 1] ?? "").split("/").pop() ?? "";
+	const match = /^.+_([^_]+)\.jsonl$/.exec(base);
+	return match ? match[1] : null;
+}
+
+const SESSION_ID = sessionIdFromArgv(process.argv.slice(2)) ?? process.env.FAKE_RPC_SESSION_ID ?? "fake-session-1";
+let sessionName = process.env.FAKE_RPC_SESSION_NAME ?? "\u5047\u4f1a\u8bdd";
 
 function reply(id, command, data) {
 	if (id === undefined) return;
@@ -153,9 +163,14 @@ rl.on("line", (line) => {
 		reply(record.id, "get_state", {
 			sessionId: SESSION_ID,
 			sessionFile: `/tmp/fake-sessions/${SESSION_ID}.jsonl`,
-			sessionName: "假会话",
+			sessionName,
 			messageCount: messages.length,
 		});
+		return;
+	}
+	if (record.type === "set_session_name") {
+		sessionName = String(record.name ?? "");
+		reply(record.id, "set_session_name", {});
 		return;
 	}
 	if (record.type === "get_messages") {

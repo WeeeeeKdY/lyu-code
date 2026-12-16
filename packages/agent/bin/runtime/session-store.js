@@ -10,7 +10,8 @@
  * （用户改过的名字）。整文件读会在大会话上很慢，没必要。
  */
 
-import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, openSync, readdirSync, readSync, rmSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { getAgentDir } from "../../dist/config.js";
 
@@ -186,4 +187,71 @@ export function findSession(sessionId) {
 		}
 	}
 	return null;
+}
+
+/** 会话文件里最后一条带 id 的条目（新追加入口的 parentId）。 */
+function lastEntryId(path, size) {
+	const tail = readSlice(path, Math.max(0, size - TAIL_BYTES), TAIL_BYTES, size).text;
+	const lines = tail.split("\n");
+	for (let i = lines.length - 1; i >= 0; i -= 1) {
+		const trimmed = lines[i].trim();
+		if (!trimmed) continue;
+		try {
+			const entry = JSON.parse(trimmed);
+			if (entry && typeof entry.id === "string") return entry.id;
+		} catch {
+			/* 半行（被 Tail 截断）或无 id，继续往前找 */
+		}
+	}
+	return null;
+}
+
+/**
+ * 给会话改名：往会话文件追加一条 `session_info` 条目（引擎的 `set_session_name` 就是这么写的）。
+ * 活跃会话由引擎的 RPC 写；这里管的是**不在跑**的会话（`session/set_title` 允许改任何一条）。
+ * @returns {string | null} 存下的标题（归一化后），文件不存在返回 null
+ */
+export function appendSessionInfo(sessionId, title) {
+	const found = findSession(sessionId);
+	if (!found) return null;
+	const name = String(title ?? "").replace(/\s+/g, " ").trim().slice(0, MAX_TITLE);
+	if (!name) return null;
+
+	let size = 0;
+	try {
+		size = statSync(found.path).size;
+	} catch {
+		return null;
+	}
+	const parentId = lastEntryId(found.path, size);
+	// 文件末尾可能没换行（写一半被杀），补一个
+	const needsNewline = size > 0 && readSlice(found.path, size - 1, 1, size).text !== "\n";
+	const entry = {
+		type: "session_info",
+		id: randomUUID().slice(0, 8),
+		...(parentId ? { parentId } : {}),
+		timestamp: new Date().toISOString(),
+		name,
+	};
+	appendFileSync(found.path, `${needsNewline ? "\n" : ""}${JSON.stringify(entry)}\n`, { mode: 0o600 });
+	return name;
+}
+
+/** 删会话文件（`session/delete`）。返回是否真的删了。 */
+export function deleteSession(sessionId) {
+	const found = findSession(sessionId);
+	if (!found) return false;
+	try {
+		rmSync(found.path, { force: true });
+	} catch {
+		return false;
+	}
+	// 目录空了就一并收掉，不留空壳
+	try {
+		const dir = join(found.path, "..");
+		if (readdirSync(dir).length === 0) rmSync(dir, { recursive: true, force: true });
+	} catch {
+		/* 收不掉也无所谓 */
+	}
+	return true;
 }

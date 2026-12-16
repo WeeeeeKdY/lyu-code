@@ -222,6 +222,22 @@ export class SessionRuntime extends EventEmitter {
 		return { sessionId: session.id, cwd };
 	}
 
+	/** 这个会话是不是正在本进程里跑着。 */
+	hasSession(sessionId) {
+		return this.sessions.has(sessionId);
+	}
+
+	/**
+	 * 给正在跑的会话改名（引擎的 `set_session_name`，它会写 `session_info` 条目）。
+	 * 不在跑的会话要改名 —— 走 session-store 的 appendSessionInfo。
+	 */
+	async setSessionName(sessionId, title) {
+		const session = this.sessions.get(sessionId);
+		if (!session) throw new Error(`没有这个会话：${sessionId}`);
+		await session.client.request("set_session_name", { name: title });
+		return true;
+	}
+
 	/** 读历史消息（`session/load` 重放用）。 */
 	async messages(sessionId) {
 		const session = this.sessions.get(sessionId);
@@ -315,6 +331,27 @@ export class SessionRuntime extends EventEmitter {
 		session.pendingPermissions.clear();
 		this.sessions.delete(sessionId);
 		session.client.close();
+	}
+
+	/**
+	 * 停会话并等引擎进程真的退出。
+	 * 删除会话文件前必须等 —— 引擎收到 SIGTERM 还会写几条收尾条目，
+	 * 不先删就先删了会被它重新写出一个文件来。
+	 */
+	async disposeSessionAndWait(sessionId, timeoutMs = 2_000) {
+		const session = this.sessions.get(sessionId);
+		if (!session) return false;
+		const exited = new Promise((resolve) => {
+			const timer = setTimeout(resolve, timeoutMs);
+			timer.unref?.();
+			session.client.once("exit", () => {
+				clearTimeout(timer);
+				resolve();
+			});
+		});
+		this.disposeSession(sessionId);
+		await exited;
+		return true;
 	}
 
 	dispose() {

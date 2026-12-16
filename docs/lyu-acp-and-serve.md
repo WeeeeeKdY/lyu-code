@@ -41,9 +41,10 @@ lyu acp                      # 引擎参数原样透传
 lyu acp --model gpt-6.2-sol
 ```
 
-ACP 方法：`initialize` / `session/new` / `session/list` / `session/load` / `session/prompt` / `session/cancel`。
+ACP 方法：`initialize` / `session/new` / `session/list` / `session/load` / `session/resume` /
+`session/set_title` / `session/delete` / `session/prompt` / `session/cancel`。
 
-`initialize` 声明 `loadSession: true` 与 `sessionCapabilities: { list: {} }`。
+`initialize` 声明 `loadSession: true` 与 `sessionCapabilities: { list, resume, title, delete }`。
 事件映射：
 
 | 引擎事件 | ACP `session/update` |
@@ -64,11 +65,12 @@ lyu serve --port 8790 --host 127.0.0.1     # 默认 8790 / 127.0.0.1
 | `GET /health` | `{ ok: true }` |
 | `GET /sessions` | → `{ sessions: [{ sessionId, cwd, title, updatedAt }] }`（`?cwd=` 只看那个目录） |
 | `POST /sessions` `{ cwd, model? }` | → `201 { sessionId }`；给 `{ sessionId }` 则接管磁盘上的旧会话 → `200` |
+| `POST /sessions/:id/title` `{ title }` | 改名 → `{ title }`（不在跑的会话写 `session_info` 行） |
 | `GET /sessions/:id/events` | SSE，`event: <type>` + `data: <标准事件 JSON>` |
 | `POST /sessions/:id/prompt` `{ text }` | → `202 { accepted: true }`；加 `?wait=1` 则等 turn 结束回 `{ stopReason }` |
 | `POST /sessions/:id/cancel` | 打断当前 turn |
 | `POST /sessions/:id/permission` `{ requestId, confirmed }` | 回答 SSE 里的 `permission_request`；已经答过/超时 → `409` |
-| `DELETE /sessions/:id` | 结束会话、杀掉引擎子进程 |
+| `DELETE /sessions/:id` | 停会话、杀引擎子进程（**不动磁盘文件**）；加 `?history=1` 连会话文件一起删（不可逆） |
 
 ### 审批（guard 的 ask 级操作）
 
@@ -117,6 +119,18 @@ lyu serve --port 8790 --host 127.0.0.1     # 默认 8790 / 127.0.0.1
   不这样做的话 `session/list` 列出来的 id 和 `session/load` 传入的 id 对不上。
 - 注意：引擎是**第一次落消息才写 jsonl** —— 刚 `session/new` 完还没说话的会话不会出现在 `list` 里。
 
+其它三个会话管理方法（都已实现）：
+
+| 方法 | 做什么 | 落点 |
+|---|---|---|
+| `session/resume` | 接管旧会话**但不重放历史**（`load` 的减配版：给「能续上、但不想重放」的客户端） | 同一个 `--session <文件>`，少一个重放循环 |
+| `session/set_title` | 改名（`{sessionId, title}`，返回**归一化后**存下的标题；空标题回 `-32602`，不存在回 `-32002`） | 在跑的会话走引擎 RPC `set_session_name`；**不在跑的**往会话文件追加一条 `session_info`（带 `id`/`parentId`），`session/list` 立刻看得到 |
+| `session/delete` | 删会话文件（不可逆） | 在跑的会话先 `disposeSessionAndWait()` 等引擎退出再 `unlink` —— 不等的话引擎收尾还会把文件写回来 |
+
+两个坑：`methods.agent.session` 里是 `setTitle`（camelCase，不是 `set_title`）；
+`session/delete` 服务端对不存在的会话回 `-32002`，但 ACP 客户端 SDK 把它**当成功**处理
+（「删一个本来就不存在的会话，结果状态一样」），所以客户端侧不会再抛。
+
 ## 测试
 
 不需要 LLM（假引擎 `test/fake-rpc-engine.mjs` 只说 RPC 协议）：
@@ -126,10 +140,9 @@ cd packages/agent
 node test/token-estimate.test.mjs   # roadmap #2 的两条补丁
 node test/acp.e2e.mjs               # 用官方 ACP 客户端 SDK 走真协议（含审批 4 个场景）
 node test/serve.e2e.mjs             # HTTP + SSE（含审批、GET /sessions、404）
-node test/session-load.e2e.mjs      # session/list + session/load 重放（含大文件标题）
+node test/session-load.e2e.mjs      # session/list/load/resume/set_title/delete（含大文件标题）
 ```
 
 ## 还没做的
 
-- `session/delete` / `session/set_title` / `session/resume` 没做（只做了 list 与 load）。
 - 沙箱：guard 是**规则匹配**（危险命令 + 敏感文件 + 可选写作用域），不是 OS 级沙箱。

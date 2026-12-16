@@ -10,13 +10,16 @@
  *   session/new        → { sessionId }
  *   session/list       → 列磁盘上的历史会话（session-store.js）
  *   session/load       → 接管旧会话并重放历史（session/update）
+ *   session/resume     → 接管旧会话但不重放历史
+ *   session/set_title  → 改名（活跃会话走引擎 RPC，不在跑的写 session_info 行）
+ *   session/delete     → 删会话文件（不可逆）
  *   session/prompt     → 跑一个 turn，期间用 session/update 流式推事件，最后回 stopReason
  *   session/cancel     → 通知，打断当前 turn
  *   session/request_permission ← 反向：引擎要审批（guard 的 ctx.ui.confirm）时问客户端
  */
 
-import { agent, methods, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
-import { findSession, listSessions } from "./session-store.js";
+import { agent, methods, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
+import { appendSessionInfo, deleteSession, findSession, listSessions } from "./session-store.js";
 
 /** 引擎里常用的工具名 → ACP 的 tool kind（影响客户端的图标/UI）。 */
 function toolKind(name) {
@@ -138,9 +141,9 @@ export function createAcpAgent({ runtime, version }) {
 			agentCapabilities: {
 				// 暂时不支持把图片/音频塞进 prompt，也不吃 embedded context
 				promptCapabilities: { image: false, audio: false, embeddedContext: false },
-				// session/load 由顶层 loadSession 开关；list 在 sessionCapabilities 里
+				// session/load 由顶层 loadSession 开关；其余会话管理能力在 sessionCapabilities 里
 				loadSession: true,
-				sessionCapabilities: { list: {} },
+				sessionCapabilities: { list: {}, resume: {}, title: {}, delete: {} },
 			},
 			authMethods: [],
 		};
@@ -163,18 +166,72 @@ export function createAcpAgent({ runtime, version }) {
 		};
 	});
 
+	/**
+	 * 把磁盘上的旧会话接上来（load 与 resume 共用的前半段）。
+	 * 找文件 → 带 `--session <文件>` 起引擎 → 拿引擎的 sessionId。
+	 */
+	async function attachExistingSession(sessionId, cwd) {
+		const found = findSession(sessionId);
+		if (!found) throw RequestError.sessionNotFound(sessionId);
+		const created = await runtime.createSession({ cwd: found.cwd || cwd, sessionPath: found.path });
+		return { found, sessionId: created.sessionId };
+	}
+
 	app.onRequest(methods.agent.session.load, async ({ params }) => {
-		const found = findSession(params.sessionId);
-		if (!found) {
-			throw new Error(`找不到会话：${params.sessionId}`);
-		}
-		const { sessionId } = await runtime.createSession({ cwd: found.cwd || params.cwd, sessionPath: found.path });
+		const { sessionId } = await attachExistingSession(params.sessionId, params.cwd);
 		// 重放历史：按 ACP 约定用 session/update 把对话给客户端铺一遍
 		const messages = await runtime.messages(sessionId);
 		for (const update of toReplayUpdates(messages)) {
 			if (!connection) break;
 			await connection.client.notify(methods.client.session.update, { sessionId, update }).catch(() => {});
 		}
+		return {};
+	});
+
+	// resume：接管旧会话但不重放历史（给「能续上、但不想重放」的客户端）
+	app.onRequest(methods.agent.session.resume, async ({ params }) => {
+		await attachExistingSession(params.sessionId, params.cwd);
+		return {};
+	});
+
+	app.onRequest(methods.agent.session.setTitle, async ({ params }) => {
+		const title = String(params.title ?? "")
+			.replace(/\s+/g, " ")
+			.trim();
+		if (!title) throw RequestError.invalidParams(undefined, "标题不能为空");
+
+		let stored;
+		if (runtime.hasSession(params.sessionId)) {
+			// 正在跑：引擎的 RPC（它会写 session_info 条目）
+			await runtime.setSessionName(params.sessionId, title);
+			stored = title;
+		} else {
+			// 不在跑：直接往会话文件追加 session_info
+			stored = appendSessionInfo(params.sessionId, title);
+			if (!stored) throw RequestError.sessionNotFound(params.sessionId);
+		}
+
+		// 告诉客户端「存下的标题是这个」（客户端应当显示服务端存的值，而不是它自己发的）
+		if (connection) {
+			void connection.client
+				.notify(methods.client.session.update, {
+					sessionId: params.sessionId,
+					update: {
+						sessionUpdate: "session_info_update",
+						title: stored,
+						updatedAt: new Date().toISOString(),
+					},
+				})
+				.catch(() => {});
+		}
+		return { title: stored };
+	});
+
+	app.onRequest(methods.agent.session.delete, async ({ params }) => {
+		if (!findSession(params.sessionId)) throw RequestError.sessionNotFound(params.sessionId);
+		// 正在跑就先停掉并等进程退出，否则它收尾时还会把文件写回来
+		if (runtime.hasSession(params.sessionId)) await runtime.disposeSessionAndWait(params.sessionId);
+		if (!deleteSession(params.sessionId)) throw RequestError.sessionNotFound(params.sessionId);
 		return {};
 	});
 
