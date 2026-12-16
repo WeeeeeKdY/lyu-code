@@ -36,9 +36,14 @@ import type { MemoryRecord } from "./types.ts";
 
 export interface Hit {
 	record: MemoryRecord;
+	/** 融合后的分（有 queryText 时是 RRF；纯向量模式是余弦+加权） */
 	score: number;
 	/** 词汇重叠命中数，0 表示只靠向量进来的 */
 	overlap: number;
+	/** 向量那一路的原始分（余弦 + 同项目加权）；给展示/调试用 */
+	vectorScore?: number;
+	/** BM25 原始分（未归一） */
+	bm25?: number;
 }
 
 export interface SearchOptions {
@@ -58,16 +63,18 @@ export interface SearchOptions {
 	requireLexical?: boolean;
 	/** 余弦高到这个程度可以免词汇门（实测几乎不会触发，留作后路） */
 	bypassLexicalAbove?: number;
-	/** BM25 在最终分里的权重（0 = 关掉 BM25，只按向量排） */
-	bm25Weight?: number;
+	/** 是否启用 BM25 那一路（默认开）。关掉就是纯向量，行为与加 BM25 之前一致 */
+	useBm25?: boolean;
+	/** RRF 常数 K：越大，头部两名的差距越被压平（默认 60，业界惯例） */
+	rrfK?: number;
 }
 
 export const DEFAULT_PROJECT_BOOST = 0.12;
 export const DEFAULT_MIN_SCORE = 0.35;
 export const DEFAULT_LIMIT = 5;
 export const DEFAULT_BYPASS_LEXICAL = 0.82;
-/** BM25 加成权重：和 DEFAULT_PROJECT_BOOST(0.12) 一个量级——能翻近似的排序，翻不动强余弦差。 */
-export const DEFAULT_BM25_WEIGHT = 0.15;
+/** RRF 常数 K（倒数排名融合）。60 是原论文/业界默认值。 */
+export const DEFAULT_RRF_K = 60;
 
 /**
  * 抽线索词：拉丁标识符（>=3 字符）+ 汉字 bigram（去停用 bigram）。
@@ -150,7 +157,8 @@ export function searchMemory(
 		queryText,
 		requireLexical = queryText !== undefined,
 		bypassLexicalAbove = DEFAULT_BYPASS_LEXICAL,
-		bm25Weight = DEFAULT_BM25_WEIGHT,
+		useBm25 = true,
+		rrfK = DEFAULT_RRF_K,
 	} = options;
 
 	const dim = store.dim;
@@ -158,12 +166,17 @@ export function searchMemory(
 
 	const count = Math.min(store.records.length, Math.floor(store.vectors.length / dim));
 	// BM25 只在有 queryText 时算：纯向量模式（没给文本）行为与以前一字不差
-	const bm25 =
-		queryText === undefined || bm25Weight <= 0
-			? null
-			: normalizeScores(bm25Scores(bm25IndexFor(store), tokenize(queryText)));
+	const bm25Raw = queryText === undefined || !useBm25 ? null : bm25Scores(bm25IndexFor(store), tokenize(queryText));
+	const bm25Norm = bm25Raw === null ? null : normalizeScores(bm25Raw);
 
-	const hits: Hit[] = [];
+	interface Candidate {
+		record: MemoryRecord;
+		vectorScore: number;
+		bm25Raw: number;
+		overlap: number;
+	}
+
+	const candidates: Candidate[] = [];
 	for (let i = 0; i < count; i++) {
 		const record = store.records[i];
 		if (excludeIds?.has(record.id)) continue;
@@ -173,19 +186,53 @@ export function searchMemory(
 		let vectorScore = cosine(store.vectors, queryVector, i * dim, dim);
 		if (project && record.project === project) vectorScore += projectBoost;
 
-		const lexicalScore = bm25 === null ? 0 : (bm25[i] ?? 0);
+		const raw = bm25Raw === null ? 0 : (bm25Raw[i] ?? 0);
+		const normalized = bm25Norm === null ? 0 : (bm25Norm[i] ?? 0);
 		// 准入：向量达标，**或** 词法命中够强（BM25 归一化后 ≥ minScore）。
 		// 后者是加 BM25 的意义 —— 精确词命中但向量没够上（缩写、标识符、改写）也能捞回来。
-		if (vectorScore < minScore && lexicalScore < minScore) continue;
+		if (vectorScore < minScore && normalized < minScore) continue;
 
 		const overlap = queryText === undefined ? 0 : lexicalOverlap(record, queryText);
 		if (requireLexical && overlap === 0 && vectorScore < bypassLexicalAbove) continue;
 
-		hits.push({ record, score: vectorScore + bm25Weight * lexicalScore, overlap });
+		candidates.push({ record, vectorScore, bm25Raw: raw, overlap });
 	}
 
-	hits.sort((a, b) => b.score - a.score);
-	return hits.slice(0, limit);
+	// 纯向量模式（没给 queryText 或显式关掉 BM25）：分就是余弦(+加权)，和加 BM25 之前一致
+	if (bm25Raw === null) {
+		return candidates
+			.map((c) => ({ record: c.record, score: c.vectorScore, overlap: c.overlap, vectorScore: c.vectorScore }))
+			.sort((a, b) => b.score - a.score)
+			.slice(0, limit);
+	}
+
+	// ── RRF（倒数排名融合）：两路各自排名，再用 1/(K+rank) 合并 ──
+	// 为什么用排名而不是「归一化后加权和」：余弦和 BM25 量纲完全不同（0.35~0.85 vs 0~10），
+	// 加权和得靠 min-max 归一化，而归一化会被候选取样的极值带偏；排名是尺度无关的。
+	const rankVec = new Map<Candidate, number>();
+	[...candidates]
+		.sort((a, b) => b.vectorScore - a.vectorScore)
+		.forEach((c, index) => rankVec.set(c, index + 1));
+
+	const rankLex = new Map<Candidate, number>();
+	candidates
+		.filter((c) => c.bm25Raw > 0) // 词上一个都没命中的不进词法榜（否则人人有份）
+		.sort((a, b) => b.bm25Raw - a.bm25Raw)
+		.forEach((c, index) => rankLex.set(c, index + 1));
+
+	const fused = candidates.map((c) => {
+		const lexicalRank = rankLex.get(c);
+		return {
+			record: c.record,
+			overlap: c.overlap,
+			vectorScore: c.vectorScore,
+			bm25: c.bm25Raw,
+			score: 1 / (rrfK + (rankVec.get(c) ?? 1)) + (lexicalRank === undefined ? 0 : 1 / (rrfK + lexicalRank)),
+		};
+	});
+
+	fused.sort((a, b) => b.score - a.score || b.vectorScore - a.vectorScore);
+	return fused.slice(0, limit);
 }
 
 /**

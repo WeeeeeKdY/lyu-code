@@ -86,6 +86,19 @@ export function formatMemoryBlock(
  * 与注入块的区别：注入要省字节，这里要把**内容**说清楚 —— 模型拿着它就要能直接判断
  * 「这条是不是我要的那次」。所以带 id、时间、类型、相关度，正文放到 400 字符。
  */
+/**
+ * 相关度怎么写：两路（向量 / BM25）有原始分就都报出来。
+ *
+ * 因为 RRF 的融合分是 1/(60+rank) 量级的，全是 0.016~0.033，单看它没有信息量；
+ * 真正有意义的是「向量多少、词上命中多少」。
+ */
+function describeScore(hit: Hit): string {
+	// 没有两路原始分（老调用 / 手搓的 Hit）就按原来的写法打分
+	if (hit.vectorScore === undefined) return hit.score.toFixed(3);
+	const lexical = hit.bm25 && hit.bm25 > 0 ? ` · bm25 ${hit.bm25.toFixed(2)}` : "";
+	return `${hit.score.toFixed(3)}（vec ${hit.vectorScore.toFixed(2)}${lexical}）`;
+}
+
 export function formatHitsForTool(hits: Hit[], now = Date.now(), bodyChars = 400): string {
 	if (hits.length === 0) return "";
 	const lines: string[] = [];
@@ -93,7 +106,7 @@ export function formatHitsForTool(hits: Hit[], now = Date.now(), bodyChars = 400
 		const { record } = hit;
 		const when = new Date(record.createdAt).toISOString().slice(0, 10);
 		lines.push(
-			`- [${record.id.slice(0, 8)}] ${when}（${relTime(record.createdAt, now)}）· ${record.kind} · 相关度 ${hit.score.toFixed(2)}`,
+			`- [${record.id.slice(0, 8)}] ${when}（${relTime(record.createdAt, now)}）· ${record.kind} · 相关度 ${describeScore(hit)}`,
 			`  ${record.title}`,
 		);
 		const body = record.text.replace(/\n+/g, " ").trim();
@@ -116,7 +129,7 @@ export function formatHitsForHuman(hits: Hit[], now = Date.now()): string {
 	if (hits.length === 0) return "没有命中。";
 	const lines: string[] = [];
 	for (const hit of hits) {
-		lines.push(`${hit.score.toFixed(3)}  ${relTime(hit.record.createdAt, now)}·${hit.record.kind}  ${hit.record.title}`);
+		lines.push(`${describeScore(hit)}  ${relTime(hit.record.createdAt, now)}·${hit.record.kind}  ${hit.record.title}`);
 		if (hit.record.files.length > 0) lines.push(`        ${hit.record.files.slice(0, 4).join("  ")}`);
 	}
 	return lines.join("\n");

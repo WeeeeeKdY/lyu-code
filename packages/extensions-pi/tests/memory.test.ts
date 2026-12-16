@@ -748,7 +748,7 @@ check("BM25 第二路召回：词法命中强、余弦没够上也能捞回来",
 		const withoutBm25 = searchMemory(store, query, {
 			minScore: 0.5,
 			queryText: "trace 落盘 session",
-			bm25Weight: 0,
+			useBm25: false,
 		});
 		assert.equal(withoutBm25.length, 0, "关掉 BM25 时，余弦 0 的记录进不来");
 
@@ -777,6 +777,32 @@ check("疑问句式不该靠 bigram 白捡分（是多少 / 是什么 整段剥�
 	const scores = bm25Scores(index, tokenize("18789 端口是多少"));
 	assert.ok(scores[0] > scores[1], `含 18789 的那条必须赢：${scores[0].toFixed(2)} vs ${scores[1].toFixed(2)}`);
 	assert.equal(scores[1], 0, "问句那条一个词都不该命中");
+});
+
+
+check("RRF 融合：score = 1/(K+rankVec) + 1/(K+rankLex)", () => {
+	const dir = tempDir();
+	try {
+		// A 向量最近（rankVec=1）但一个词都没命中；B 向量正交、词法满分（rankLex=1）
+		const a = makeNote("毫不相关的一条记录", { cwd: "/tmp/p", now: 1 })!;
+		const b = makeNote("trace 落盘 session.jsonl", { cwd: "/tmp/p", now: 2 })!;
+		appendRecord(a, vec(1, 0, 0, 0), dir);
+		appendRecord(b, vec(0, 1, 0, 0), dir);
+		const store = loadStore(dir);
+
+		const hits = searchMemory(store, vec(1, 0, 0, 0), { queryText: "trace 落盘", minScore: 0.35 });
+		assert.equal(hits.length, 2, "B 靠词法命中捞回来，A 靠向量");
+
+		const byId = new Map(hits.map((h) => [h.record.id, h]));
+		const hitA = byId.get(a.id)!;
+		const hitB = byId.get(b.id)!;
+		const K = 60;
+		assert.ok(Math.abs(hitA.score - 1 / (K + 1)) < 1e-9, `A 只该有向量那一项：${hitA.score}`);
+		assert.ok(Math.abs(hitB.score - (1 / (K + 2) + 1 / (K + 1))) < 1e-9, `B 两项都有：${hitB.score}`);
+		assert.equal(hits[0].record.id, b.id, "两路都有分的 B 应该压过只有一路的 A");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 if (failures > 0) {
