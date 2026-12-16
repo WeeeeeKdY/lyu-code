@@ -102,8 +102,17 @@
     .canvas-wrap svg path.edge-true { stroke: var(--success); filter: drop-shadow(0 0 4px rgba(74,222,128,0.3)); }
     .canvas-wrap svg path.edge-false { stroke: var(--danger); filter: drop-shadow(0 0 4px rgba(248,113,113,0.3)); }
     .canvas-wrap svg path.edge-body { stroke: var(--accent4); filter: drop-shadow(0 0 4px var(--accent4-glow)); stroke-dasharray: 4 4; }
+    /* 回边（指向左边的环）：橙色 + 密虚线，和正向连线一眼能区分 */
+    .canvas-wrap svg path.edge-loop { stroke: var(--accent3); filter: drop-shadow(0 0 4px var(--accent3-glow)); stroke-dasharray: 3 5; }
     .canvas-wrap svg path.active { opacity: 1; stroke-dasharray: none; }
     .edge-label { font-family: var(--font-mono); font-size: 10px; fill: var(--text-muted); }
+    /* 箭头：颜色跟着边的类型走（marker 里的 path 不受全局 fill:none 影响，这里单独上色） */
+    .canvas-wrap svg marker path { fill: var(--accent); stroke: none; }
+    #arrow-true path { fill: var(--success); }
+    #arrow-false path { fill: var(--danger); }
+    #arrow-body path { fill: var(--accent4); }
+    #arrow-loop path { fill: var(--accent3); }
+    .edge-label.loop-label { fill: var(--accent3); }
 
     /* Nodes */
     .node { position: absolute; width: 180px; background: var(--bg-secondary); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); cursor: move; user-select: none; transition: box-shadow 0.15s, border-color 0.15s; }
@@ -737,36 +746,69 @@
       }
     }
 
+    // 箭头 marker：每次重建（svg.innerHTML 会被清空）。颜色由 CSS 按 id 分配。
+    const ARROW_DEFS = `<defs>${['default', 'true', 'false', 'body', 'loop'].map(id =>
+      `<marker id="arrow-${id}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>`
+    ).join('')}</defs>`;
+
     function drawArrows() {
       const svg = document.getElementById('arrows');
-      svg.innerHTML = '';
+      svg.innerHTML = ARROW_DEFS;
       for (const e of edges) {
         const src = nodes.find(n => n.id === e.source);
         const tgt = nodes.find(n => n.id === e.target);
         if (!src || !tgt) continue;
 
-        const p1 = getPortPos(src, e.sourcePort || 'out');
+        const port = e.sourcePort || 'out';
+        const p1 = getPortPos(src, port);
         const p2 = getPortPos(tgt, 'in');
-        const mx = (p1.x + p2.x) / 2;
+        const midX = (p1.x + p2.x) / 2;
+
+        // 回边：目标在源左边。正向的贝塞尔按左右顺序画的，回边会被拉成一条穿过节点的直线，
+        // 所以往下绕一个弧，从底部回去。
+        const isLoop = p2.x < p1.x - 10;
+        let d;
+        let yb = null;
+        if (isLoop) {
+          // 目标在下方就往下面绕、在上方就往上面绕 —— 两条回边不会挤在同一个弧上
+          yb = p2.y >= p1.y ? Math.max(p1.y, p2.y) + 90 : Math.min(p1.y, p2.y) - 90;
+          d = `M${p1.x},${p1.y} C${p1.x + 70},${yb} ${p2.x - 70},${yb} ${p2.x},${p2.y}`;
+        } else {
+          d = `M${p1.x},${p1.y} C${midX},${p1.y} ${midX},${p2.y} ${p2.x},${p2.y}`;
+        }
+        // 标签放在「曲线上 t=0.5 那个点」，不是直线中点 —— 回边绕出去的时候直线中点在空白里
+        const anchorY = yb === null ? (p1.y + p2.y) / 2 : (p1.y + p2.y + 6 * yb) / 8;
 
         const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        path.setAttribute('d', `M${p1.x},${p1.y} C${mx},${p1.y} ${mx},${p2.y} ${p2.x},${p2.y}`);
+        path.setAttribute('d', d);
 
-        const port = e.sourcePort || 'out';
         const classMap = { true: 'edge-true', false: 'edge-false', body: 'edge-body' };
         path.classList.add(classMap[port] || 'edge-default');
+        if (isLoop) path.classList.add('edge-loop');
         if (e._active) path.classList.add('active');
+        const kind = isLoop ? 'loop' : ({ true: 'true', false: 'false', body: 'body' }[port] || 'default');
+        path.setAttribute('marker-end', `url(#arrow-${kind})`);
         svg.appendChild(path);
 
         if (['true','false','body','done'].includes(port)) {
           const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-          label.setAttribute('x', mx);
-          label.setAttribute('y', (p1.y + p2.y) / 2 - 6);
+          label.setAttribute('x', midX);
+          label.setAttribute('y', anchorY - 6);
           label.setAttribute('text-anchor', 'middle');
           label.classList.add('edge-label');
           const labelMap = { true: '✓', false: '✗', body: '🔁', done: '✓' };
           label.textContent = labelMap[port] || '';
           svg.appendChild(label);
+        }
+
+        if (isLoop) {
+          const loopLabel = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+          loopLabel.setAttribute('x', midX);
+          loopLabel.setAttribute('y', anchorY + 12);
+          loopLabel.setAttribute('text-anchor', 'middle');
+          loopLabel.classList.add('edge-label', 'loop-label');
+          loopLabel.textContent = '↺ 回环';
+          svg.appendChild(loopLabel);
         }
       }
 

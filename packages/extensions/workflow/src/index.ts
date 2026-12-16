@@ -807,7 +807,12 @@ function handleWsMessage(raw: string) {
       const previous = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) as Workflow : undefined;
       const saved: Workflow = {
         id, name: wf.name.slice(0, 120), nodes: wf.nodes, edges: wf.edges,
-        globalMaxLoops: 1, maxUpstreamLength: wf.maxUpstreamLength ?? 8000,
+        // 以前这里写死 1（当时这个字段没人读，无所谓）。现在它真的能提前循死循环，
+        // 保存时丢掉用户设的值会让回边第二轮就被提前掉。
+        globalMaxLoops: Number.isFinite(Number(wf.globalMaxLoops)) && Number(wf.globalMaxLoops) > 0
+          ? Math.min(Math.floor(Number(wf.globalMaxLoops)), 100)
+          : 10,
+        maxUpstreamLength: wf.maxUpstreamLength ?? 8000,
         createdAt: previous?.createdAt ?? Date.now(), updatedAt: Date.now(),
       };
       validateWorkflow(saved, false);
