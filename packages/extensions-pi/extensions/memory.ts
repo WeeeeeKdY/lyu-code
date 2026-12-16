@@ -12,6 +12,7 @@
  */
 
 import { Type } from "typebox";
+import { archiveStore, maybeArchive } from "../src/memory/archive.ts";
 import { captureFromMessages, makeNote } from "../src/memory/capture.ts";
 import { describeEmbedderProblem, embed, embedMany, isEmbedderReady, readyWithin, warmup } from "../src/memory/embed.ts";
 import { formatHitsForHuman, formatHitsForTool, formatMemoryBlock, BRIEF_LIMIT, BRIEF_MAX_BLOCK_CHARS, BRIEF_MAX_ITEM_CHARS } from "../src/memory/format.ts";
@@ -19,6 +20,7 @@ import { keywordSearch, searchMemory, filterByIdentifiers, type Hit } from "../s
 import { findSuperseded, supersedeThreshold } from "../src/memory/supersede.ts";
 import { appendRecord, loadStore, projectKey } from "../src/memory/store.ts";
 import type { MemoryRecord } from "../src/memory/types.ts";
+import { touchUsage } from "../src/memory/usage.ts";
 
 /** 会话空闲多久后落盘。太短会把中间态也记下来，太长进程被杀就丢了。 */
 const CAPTURE_DEBOUNCE_MS = 20_000;
@@ -26,6 +28,8 @@ const CAPTURE_DEBOUNCE_MS = 20_000;
 const WAIT_FOR_EMBEDDER_MS = 600;
 /** 子代理会带 PI_MEMORY_MODE=off：它们不该重复注入记忆，也不该写记忆。 */
 const DISABLED = process.env.PI_MEMORY_MODE === "off";
+/** 冷热归档自动跑的开/关（PI_MEMORY_ARCHIVE=0 关掉；手动 /memory archive 仍可用）。 */
+const ARCHIVE_ENABLED = process.env.PI_MEMORY_ARCHIVE !== "0";
 
 /**
  * 注入档位。
@@ -189,6 +193,19 @@ export default function memoryExtension(pi: any) {
 			state.embedderWarned = false;
 			// 后台预热嵌入器，别挡住会话启动
 			warmup();
+			// 冷热归档：到了日子才跑（7 天一次）
+			if (ARCHIVE_ENABLED && !DISABLED) {
+				try {
+					const archived = maybeArchive();
+					if (archived?.changed) {
+						console.error(
+							`[memory] 冷热归档：${archived.archived} 条 → archive.jsonl（superseded ${archived.superseded} / stale ${archived.stale}）`,
+						);
+					}
+				} catch (err) {
+					logError("archive", err);
+				}
+			}
 		} catch (err) {
 			logError("session_start", err);
 		}
@@ -286,6 +303,8 @@ export default function memoryExtension(pi: any) {
 				console.error(block);
 			}
 			for (const hit of hits) state.injected.add(hit.record.id);
+			// 命中记账：冷热归档据此判「长期未命中」
+			touchUsage(hits.map((hit) => hit.record.id));
 			return {
 				message: {
 					customType: "memory-context",
@@ -416,6 +435,7 @@ export default function memoryExtension(pi: any) {
 
 				// 已经给模型看过的，就别在下一轮再注入一次。
 				for (const hit of hits) state.injected.add(hit.record.id);
+				touchUsage(hits.map((hit) => hit.record.id));
 
 				let text = formatHitsForTool(hits, Date.now(), 300);
 				// 工具结果也是上下文：太长就截，别让一次 recall 比注入还贵。
@@ -476,6 +496,7 @@ export default function memoryExtension(pi: any) {
 							supersededWrites > 0 ? ` · 本次已取代 ${supersededWrites} 条` : ""
 						}`,
 						`嵌入器：${embedderLine}`,
+						`冷热归档：${ARCHIVE_ENABLED ? "开（7 天一次）" : "关（/memory archive 仍可手动跑）"}`,
 					];
 					if (skippedWrites > 0) {
 						lines.push(`本次会话有 ${skippedWrites} 条没存下来（嵌入失败）`);
@@ -528,7 +549,24 @@ export default function memoryExtension(pi: any) {
 					return;
 				}
 
-				emit("用法：/memory [stats|list|search <词>|add <内容>]");
+				if (verb === "archive") {
+					const dryRun = tail === "dry";
+					const result = archiveStore(undefined, { dryRun });
+					if (result.archived === 0) {
+						emit(`没有可归档的记录（${result.kept} 条都还在用）。`);
+						return;
+					}
+					emit(
+						[
+							`${dryRun ? "（dry run，未落盘）" : "已归档"}：${result.archived} 条 → ${result.archivePath}`,
+							`其中 superseded ${result.superseded} 条 / 长期未命中 ${result.stale} 条`,
+							`活跃保留 ${result.kept} 条，向量 ${(result.bytesBefore / 1024).toFixed(0)}KB → ${(result.bytesAfter / 1024).toFixed(0)}KB`,
+						].join("\n"),
+					);
+					return;
+				}
+
+				emit("用法：/memory [stats|list|search <词>|add <内容>|archive [dry]]");
 			} catch (err) {
 				logError("command", err);
 				emit(`记忆命令出错：${err instanceof Error ? err.message : String(err)}`);

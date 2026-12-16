@@ -6,16 +6,18 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureFromMessages, distill, makeNote } from "../src/memory/capture.ts";
+import { archiveStore, maybeArchive } from "../src/memory/archive.ts";
 import { explainEmbedderError } from "../src/memory/embed.ts";
 import { MAX_BLOCK_CHARS, formatMemoryBlock, formatHitsForHuman, formatHitsForTool } from "../src/memory/format.ts";
 import { keywordSearch, lexicalOverlap, searchMemory, tokens } from "../src/memory/search.ts";
 import { bm25Scores, buildBm25Index, idf, tokenize } from "../src/memory/bm25.ts";
 import { appendRecord, contentHash, loadStore, projectKey } from "../src/memory/store.ts";
 import { findSuperseded } from "../src/memory/supersede.ts";import { clampText, oneLine, MAX_TEXT } from "../src/memory/types.ts";
+import { loadUsage, touchUsage } from "../src/memory/usage.ts";
 
 let failures = 0;
 function check(name: string, fn: () => void): void {
@@ -800,6 +802,111 @@ check("RRF 融合：score = 1/(K+rankVec) + 1/(K+rankLex)", () => {
 		assert.ok(Math.abs(hitA.score - 1 / (K + 1)) < 1e-9, `A 只该有向量那一项：${hitA.score}`);
 		assert.ok(Math.abs(hitB.score - (1 / (K + 2) + 1 / (K + 1))) < 1e-9, `B 两项都有：${hitB.score}`);
 		assert.equal(hits[0].record.id, b.id, "两路都有分的 B 应该压过只有一路的 A");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------- 命中记账 / 冷热归档
+
+const DAY = 24 * 60 * 60 * 1000;
+
+check("命中记账：touchUsage 累加 hits、刷新 lastHitAt", () => {
+	const dir = tempDir();
+	try {
+		touchUsage(["m-a", "m-b", "m-a"], 1000, dir);
+		touchUsage(["m-a"], 2000, dir);
+		const usage = loadUsage(dir);
+		assert.equal(usage["m-a"].hits, 2);
+		assert.equal(usage["m-a"].lastHitAt, 2000);
+		assert.equal(usage["m-b"].hits, 1);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+check("冷热归档：superseded 过期 + 长期未命中进 archive.jsonl，活跃的留下", () => {
+	const dir = tempDir();
+	try {
+		const now = Date.now();
+		const old = makeNote("被新结论取代的旧说法", { cwd: "/tmp/p", now: now - 60 * DAY })!;
+		const cold = makeNote("三个月没被命中的旧结论", { cwd: "/tmp/p", now: now - 90 * DAY })!;
+		const hot = makeNote("最近还在用的约定", { cwd: "/tmp/p", now: now - 90 * DAY })!;
+		const fresh = makeNote("刚记下来的新结论", { cwd: "/tmp/p", now })!;
+		appendRecord(old, vec(1, 0, 0, 0), dir);
+		appendRecord(cold, vec(0, 1, 0, 0), dir);
+		appendRecord(hot, vec(0, 0, 1, 0), dir);
+		appendRecord(fresh, vec(0, 0, 0, 1), { supersedes: [old.id], supersededAt: now - 20 * DAY }, dir);
+		// hot 昨天还被命中过，不该归
+		touchUsage([hot.id], now - DAY, dir);
+
+		const result = archiveStore(dir, { now });
+		assert.equal(result.archived, 2, `归档 ${result.archived} 条`);
+		assert.equal(result.superseded, 1);
+		assert.equal(result.stale, 1);
+		assert.equal(result.kept, 2);
+		assert.equal(result.changed, true);
+
+		// 活跃库只剩 hot + fresh，向量跟着缩减且仍然对齐
+		const store = loadStore(dir);
+		assert.deepEqual(
+			store.records.map((r) => r.id).sort(),
+			[hot.id, fresh.id].sort(),
+		);
+		assert.equal(store.vectors.length, 2 * 4, "向量条数要和记录数对齐");
+		assert.deepEqual([...store.vectors.subarray(0, 4)], [0, 0, 1, 0], "hot 的向量要跟着重排");
+
+		// 归档文件里两条，带原因
+		const archived = readFileSync(result.archivePath, "utf-8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+		assert.equal(archived.length, 2);
+		assert.equal(archived.find((a) => a.id === cold.id).archiveReason, "stale");
+		assert.equal(archived.find((a) => a.id === old.id).archiveReason, "superseded");
+
+		// 归档的 id 从 usage 里删掉；meta.json 记下计数与时间
+		const usage = loadUsage(dir);
+		assert.ok(!(cold.id in usage));
+		assert.ok(hot.id in usage, "留下的记录记账不该动");
+		const meta = JSON.parse(readFileSync(join(dir, "meta.json"), "utf-8"));
+		assert.equal(meta.count, 2);
+		assert.equal(meta.lastArchiveAt, now);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+check("冷热归档：dryRun 不算不写", () => {
+	const dir = tempDir();
+	try {
+		const now = Date.now();
+		const cold = makeNote("三个月没被命中的旧结论", { cwd: "/tmp/p", now: now - 90 * DAY })!;
+		appendRecord(cold, vec(1, 0, 0, 0), dir);
+
+		const result = archiveStore(dir, { now, dryRun: true });
+		assert.equal(result.archived, 1);
+		assert.equal(result.changed, false);
+		assert.equal(loadStore(dir).records.length, 1, "dry run 不该删记录");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+check("自动归档：7 天内不重复跑", () => {
+	const dir = tempDir();
+	try {
+		const now = Date.now();
+		const cold = makeNote("三个月没被命中的旧结论", { cwd: "/tmp/p", now: now - 90 * DAY })!;
+		const fresh = makeNote("刚记下来的", { cwd: "/tmp/p", now })!;
+		appendRecord(cold, vec(1, 0, 0, 0), dir);
+		appendRecord(fresh, vec(0, 1, 0, 0), dir);
+
+		const first = maybeArchive(dir, { now });
+		assert.ok(first, "第一次该跑");
+		assert.equal(first!.archived, 1);
+		assert.equal(maybeArchive(dir, { now: now + DAY }), null, "隔天不该再跑");
+		assert.ok(maybeArchive(dir, { now: now + 8 * DAY }), "满 7 天后再跑");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
