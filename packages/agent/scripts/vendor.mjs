@@ -137,27 +137,6 @@ const PATCHES = [
 		],
 	},
 	{
-		id: "install-telemetry-removed",
-		kind: "policy",
-		why: "启动时往 pi.dev/api/report-install 报一条安装记录。我们不需要安装量数据，也没有理由替上游收集 —— 直接摘掉，不是改成默认关（默认关还能被 PI_TELEMETRY=1 打开）",
-		patches: [
-			{
-				only: "modes/interactive/interactive-mode.js",
-				find: "    reportInstallTelemetry(version) {\n        if (process.env.PI_OFFLINE) {",
-				replace: "    reportInstallTelemetry(version) {\n        return; // lyu: 安装遥测已移除，见 NOTICE.md\n        if (process.env.PI_OFFLINE) {",
-				required: true,
-				expect: 1,
-			},
-			{
-				only: "bundle/chunks/",
-				find: "reportInstallTelemetry(version2){process.env.PI_OFFLINE||",
-				replace: "reportInstallTelemetry(version2){return;process.env.PI_OFFLINE||",
-				required: true,
-				expect: 1,
-			},
-		],
-	},
-	{
 		id: "changelog-url",
 		kind: "policy",
 		why: "「有新版本」提示里的 Changelog 链接指向 pi.dev（我们发了版，那里不会有我们的更新日志）",
@@ -287,6 +266,9 @@ const PATCHES = [
             return Math.ceil(chars / 4);
         }
         case "bashExecution": {
+            // !! output is excluded from the LLM context (see convertToLlm)
+            if (message.excludeFromContext)
+                return 0;
             chars = message.command.length + message.output.length;
             return Math.ceil(chars / 4);
         }
@@ -367,6 +349,8 @@ const PATCHES = [
         case "toolResult":
             return Math.ceil(lyuContentWeight(message.content) / 4);
         case "bashExecution":
+            if (message.excludeFromContext)
+                return 0;
             return Math.ceil((lyuWeight(message.command) + lyuWeight(message.output)) / 4);
         case "branchSummary":
         case "compactionSummary":
@@ -379,7 +363,7 @@ const PATCHES = [
 			},
 			{
 				only: "bundle/chunks/",
-				find: `function estimateTokens(message){let chars=0;switch(message.role){case"system":{let system=message;if(chars=estimateTextAndImageContentChars(system.content),system.sections)for(let section of Object.values(system.sections))section&&(chars+=section.length);return system.toolsAdded&&(chars+=JSON.stringify(system.toolsAdded).length),Math.ceil(chars/4)}case"user":return chars=estimateTextAndImageContentChars(message.content),Math.ceil(chars/4);case"assistant":{let assistant=message;for(let block of assistant.content)block.type==="text"?chars+=block.text.length:block.type==="thinking"?chars+=block.thinking.length:block.type==="toolCall"&&(chars+=block.name.length+JSON.stringify(block.arguments).length);return Math.ceil(chars/4)}case"custom":case"toolResult":return chars=estimateTextAndImageContentChars(message.content),Math.ceil(chars/4);case"bashExecution":return chars=message.command.length+message.output.length,Math.ceil(chars/4);case"branchSummary":case"compactionSummary":return chars=message.summary.length,Math.ceil(chars/4)}return 0}`,
+				find: `function estimateTokens(message){let chars=0;switch(message.role){case"system":{let system=message;if(chars=estimateTextAndImageContentChars(system.content),system.sections)for(let section of Object.values(system.sections))section&&(chars+=section.length);return system.toolsAdded&&(chars+=JSON.stringify(system.toolsAdded).length),Math.ceil(chars/4)}case"user":return chars=estimateTextAndImageContentChars(message.content),Math.ceil(chars/4);case"assistant":{let assistant=message;for(let block of assistant.content)block.type==="text"?chars+=block.text.length:block.type==="thinking"?chars+=block.thinking.length:block.type==="toolCall"&&(chars+=block.name.length+JSON.stringify(block.arguments).length);return Math.ceil(chars/4)}case"custom":case"toolResult":return chars=estimateTextAndImageContentChars(message.content),Math.ceil(chars/4);case"bashExecution":return message.excludeFromContext?0:(chars=message.command.length+message.output.length,Math.ceil(chars/4));case"branchSummary":case"compactionSummary":return chars=message.summary.length,Math.ceil(chars/4)}return 0}`,
 				replace: `function estimateTokens(message) {
     // [lyu] CJK 加权字符计数。上游一律 chars/4（英文经验值）—— 中文/日文/韩文约 1 token/字，
     // 直接除 4 会把上下文低估 3–4 倍。本地 relay 回的 usage 是 0 时全靠这个估算决定要不要压缩，
@@ -449,6 +433,8 @@ const PATCHES = [
         case "toolResult":
             return Math.ceil(lyuContentWeight(message.content) / 4);
         case "bashExecution":
+            if (message.excludeFromContext)
+                return 0;
             return Math.ceil((lyuWeight(message.command) + lyuWeight(message.output)) / 4);
         case "branchSummary":
         case "compactionSummary":

@@ -9,7 +9,7 @@
 
 | 项目 | 版本 | 许可证 | 版权 |
 | --- | --- | --- | --- |
-| `@earendil-works/pi-coding-agent` | 1.5.2 | MIT | Copyright (c) 2026 Earendil Inc. |
+| `@earendil-works/pi-coding-agent` | 1.10.0 | MIT | Copyright (c) 2026 Earendil Inc. |
 
 取件方式见 `scripts/vendor.mjs`：`npm pack` 后解包，把 `dist/` `docs/` `schemas/`
 原样拷入，然后按补丁表改少数几处（见下节）。**我们不分叉上游源码树**，
@@ -61,12 +61,16 @@ SOFTWARE.
 | 改动 | 上游原本的行为 | 现在 | 可否改回 |
 | --- | --- | --- | --- |
 | 发布源 | 向 `pi.dev/api/latest-version` 查最新版 | 向 npm 上的 `lyu-code` 查 | `LYU_LATEST_VERSION_URL` |
-| 安装遥测 | 启动时向 `pi.dev/api/report-install` 报一条记录 | **已移除**，不再发出任何请求 | 不支持，这是有意移除 |
 | 更新日志链接 | 「有新版本」提示链到 `pi.dev/changelog` | 链到本仓 releases | `LYU_CHANGELOG_URL` |
 | 下载提示 | 装不上更新时指向上游 `pi` 的 releases | 指向本仓 releases | `LYU_DOWNLOAD_URL` |
 | 安装脚本提示 | 提示里给的是 `curl -fsSL https://pi.dev/install.sh \| sh` | 指向本仓的安装说明 | 不支持 |
 | token 兜底估算（usage） | 只要 `calculateContextTokens(usage) > 0` 就采信这条 usage | prompt 侧（`input`+`cacheRead`+`cacheWrite`）为 0 的 usage 视为不可信，退回按消息内容估算 | `LYU_TOKEN_FALLBACK=0` |
 | token 兜底估算（字符→token） | 一律 `chars / 4`（英文经验值） | CJK 记 4 个字符权重、其余记 1，再统一 `/ 4`（汉字≈1 token，英文仍是 4 字符≈1 token） | `LYU_TOKEN_FALLBACK=0` |
+
+**安装遥测**：1.5.2 时我们有一条 `install-telemetry-removed` 补丁（把 `reportInstallTelemetry`
+改成立即返回，不再往 `pi.dev/api/report-install` 报记录）。**1.7.0 上游自己把 `reportInstallTelemetry`
+删了**（1.10.0 的 dist 里 `report-install` 已搜不到），所以那条补丁整条删除 —— 行为没变（都不再上报），
+只是不再需要动代码。
 
 两条 token 补丁的来由：部分本地 relay（如 `catpaw-anthropic-relay`）回的 `input_tokens` 是 0、只有 `output_tokens` 非 0。上游 `calculateContextTokens` 走 `totalTokens || input + output + …`，算出的是 `output` 那几百，仍然 > 0 —— 于是被当成有效 usage 采信，上下文被算成几百 token，`shouldCompact` 永不触发。而它退回去的兜底估算又是 `chars / 4`，中文按这个口径会低估 3–4 倍，同样压不出来。两条合起来才成立：先不信那条 usage，再把兜底估算换算成中文口径。
 
@@ -77,18 +81,20 @@ SOFTWARE.
 ## 3. 仍然是上游的服务（已知、未改）
 
 以下能力指向上游托管的服务。它们只在用户主动使用时触发，或者在我们这种装法下根本走不到。
-这里列出来是为了不制造误解 —— 包括 `scripts/brand-baseline.json` 里那 62 处 `pi.dev` 的去向：
+这里列出来是为了不制造误解 —— 包括 `scripts/brand-baseline.json` 里那 83 处 `pi.dev` 的去向：
 
 - `/share` 会话分享的查看页默认 `https://pi.dev/session/`（4 处，可用 `PI_SHARE_VIEWER_URL` 覆盖）。
   我们没有自己的查看器，所以保留默认值而不是把功能做成坏的。
-- 模型网关 `radius.pi.dev`（36 处）—— 上游托管的中转服务，属于 provider 配置的一部分。
+- 模型网关 `radius.pi.dev`（55 处）—— 上游托管的中转服务，属于 provider 配置的一部分。
 - OAuth 客户端元数据 `https://pi.dev/oauth`（2 处）—— 登录流程里的 client metadata 地址。
-- 主题文件的 JSON Schema 地址 `pi.dev/schemas/theme.schema.json`（2 处）—— 只是给编辑器的校验提示。
+- 主题文件 / MCP 配置的 JSON Schema 地址 `pi.dev/schemas/theme.schema.json`（2 处）、
+  `pi.dev/schemas/mcp.schema.json`（1 处，只在注释里）—— 只是给编辑器的校验提示。
 - bun 单文件版的自更新源 `pi.dev/api/installer/releases`（2 处）—— 只有存在 `managed-install.json`
   标记时才会用到，而我们的分发形态（npm 全局安装）从不会创建它，属于走不到的分支。
+- 远端模型目录 `https://pi.dev`（1.10.0 新增 `core/remote-catalog-provider.js`）—— 模型目录从 pi.dev
+  拉、4 小时刷新。但 CLI 里所有 `ModelRuntime.create` 都传 `allowModelNetwork: false`，**不会联网**
+  （只有 SDK 显式开才走）；另外 `PI_OFFLINE` 能关掉启动时的全部网络请求（版本检查 + 目录刷新）。
 - 部分报错与迁移提示里链到上游仓库的文档和 issue —— 那里确实是相关行为的定义处。
-- `pi.dev/api/report-install` 的字符串仍留在 dist 里，但它所在的函数已被补丁改成立即返回，
-  是死代码。之所以不删字符串，是因为删了会掩盖「这个函数原来干过什么」，而 NOTICE 应该让这事看得见。
 
 ## 4. 不在本包内的第三方程序
 

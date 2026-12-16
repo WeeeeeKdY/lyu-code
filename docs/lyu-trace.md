@@ -59,7 +59,7 @@
 - propagation：`x-lyu-trace-id` / `x-lyu-span-id` 注入与还原，跨上下文父子链不断
 - 认不出来的上下文**不伪造 link**（假 id 比没有更糟）
 
-**类型级一致性**：`@earendil-works/pi-telemetry` 只是 devDependency，**钉死 1.5.2**（与引擎同版本，漂了校验就失去意义）。`test/telemetry.conformance.ts` + `tsconfig.json` 用 `tsc --noEmit` 证明它真的满足上游接口 —— 上游改接口这里就红。
+**类型级一致性**：`@earendil-works/pi-telemetry` 只是 devDependency，**钉死 1.10.0**（与引擎同版本，漂了校验就失去意义）。`test/telemetry.conformance.ts` + `tsconfig.json` 用 `tsc --noEmit` 证明它真的满足上游接口 —— 上游改接口这里就红。
 
 **运行时语义自检**：`node scripts/check-trace-telemetry.ts`，6 项（父子关系、事件相对时间、抛错落地、指标聚合、propagation 往返、不伪造 link）。
 

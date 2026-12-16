@@ -168,3 +168,21 @@ New version 1.6.1 is available. Run lyu update
 - 抓 TUI 横幅：`python3 /tmp/capture-banner.py [Apple_Terminal|iTerm.app]`。用 pty 起 TUI、
   抓原始字节、剥 ANSI 后找 `<名字> vX.Y.Z`。管道里 TUI 不进交互模式，**不写 pty 是抓不到的**。
   它会清空并重建 `/tmp/lyu-banner-home`、`/tmp/lyu-banner-proj`，原始字节落 `/tmp/banner-raw.bin`
+
+## 引擎升级：1.5.2 → 1.10.0
+
+`vendor.piCLI` 改为 1.10.0；5 个 `@earendil-works/*` 依赖同步 1.10.0，并新增 `@earendil-works/pi-schema: 1.10.0`
+（1.10.0 的 `core/mcp-config-schema.js` 直接 import 它）。`extensions-pi` 的 devDep `@earendil-works/pi-telemetry`
+也对齐 1.10.0。
+
+补丁表两处变化（`scripts/vendor.mjs`）：
+
+- **删 `install-telemetry-removed`**：1.7.0 上游自己删了 `reportInstallTelemetry`，dist 里 `report-install` 已搜不到。
+- **`cjk-token-estimate` 两处 find 更新**：1.7.0 在 `bashExecution` 分支加了 `excludeFromContext` 早退
+  （core 里是 `if (message.excludeFromContext) return 0;`，bundle 是 `return message.excludeFromContext?0:(…)`），
+  find 要带上它，replace 里也要保留这个早退。
+
+brand-check 基线（升级后实测，两仓一致）：`pi.dev 62→83`、`earendil-works 219→226`、`PI_ 387→415`，其余不变。
+新增的 `pi.dev` 主要是模型目录（`radius.pi.dev` 36→55）和 1.10.0 新增的 remote catalog provider ——
+后者只有 SDK 显式 `allowModelNetwork: true` 才联网，CLI 全部路径传 false；`PI_OFFLINE` 可关全部启动网络请求。
+NOTICE.md 已同步（删了安装遥测那条、更新计数、补上远端目录说明）。
