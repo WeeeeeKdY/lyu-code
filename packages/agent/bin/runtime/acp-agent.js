@@ -20,6 +20,15 @@
 
 import { agent, methods, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
 import { appendSessionInfo, deleteSession, findSession, listSessions } from "./session-store.js";
+import { activeLock, describeLock, SessionBusyError } from "./session-lock.js";
+
+/** 会话被另一个进程占着时给客户端看的错误（-32000 服务器错误，data 里带 pid）。 */
+function busyError(sessionId, owner) {
+	return new RequestError(-32000, `会话正在被另一个进程使用（${describeLock(owner)}）`, {
+		sessionId,
+		...(owner?.pid ? { pid: owner.pid } : {}),
+	});
+}
 
 /** 引擎里常用的工具名 → ACP 的 tool kind（影响客户端的图标/UI）。 */
 function toolKind(name) {
@@ -173,8 +182,16 @@ export function createAcpAgent({ runtime, version }) {
 	async function attachExistingSession(sessionId, cwd) {
 		const found = findSession(sessionId);
 		if (!found) throw RequestError.sessionNotFound(sessionId);
-		const created = await runtime.createSession({ cwd: found.cwd || cwd, sessionPath: found.path });
-		return { found, sessionId: created.sessionId };
+		// 引擎没有锁：已经在别处跑着的会话不能再开一个写者
+		const holder = activeLock(found.path);
+		if (holder && holder.pid !== process.pid) throw busyError(sessionId, holder);
+		try {
+			const created = await runtime.createSession({ cwd: found.cwd || cwd, sessionPath: found.path });
+			return { found, sessionId: created.sessionId };
+		} catch (error) {
+			if (error instanceof SessionBusyError) throw busyError(sessionId, error.owner);
+			throw error;
+		}
 	}
 
 	app.onRequest(methods.agent.session.load, async ({ params }) => {
@@ -228,7 +245,11 @@ export function createAcpAgent({ runtime, version }) {
 	});
 
 	app.onRequest(methods.agent.session.delete, async ({ params }) => {
-		if (!findSession(params.sessionId)) throw RequestError.sessionNotFound(params.sessionId);
+		const found = findSession(params.sessionId);
+		if (!found) throw RequestError.sessionNotFound(params.sessionId);
+		// 别的进程正在用这个会话：不能删
+		const holder = activeLock(found.path);
+		if (holder && holder.pid !== process.pid) throw busyError(params.sessionId, holder);
 		// 正在跑就先停掉并等进程退出，否则它收尾时还会把文件写回来
 		if (runtime.hasSession(params.sessionId)) await runtime.disposeSessionAndWait(params.sessionId);
 		if (!deleteSession(params.sessionId)) throw RequestError.sessionNotFound(params.sessionId);

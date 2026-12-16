@@ -114,6 +114,39 @@ try {
 			if (other.sessions.length !== 0) throw new Error(`列了 ${other.sessions.length} 条`);
 		});
 
+		// 占用声明：别的活进程占着就不许 load（引擎没有锁，这一层只能我们挡）
+		writeFileSync(`${bigFile}.lock`, JSON.stringify({ pid: 1, startedAt: "2026-12-16T00:00:00.000Z" }));
+		let busyError = null;
+		try {
+			await ctx.request(methods.agent.session.load, {
+				sessionId: BIG_SESSION_ID,
+				cwd: PROJECT_CWD,
+				mcpServers: [],
+			});
+		} catch (error) {
+			busyError = error;
+		}
+		check("会话被别的进程占着 → session/load 报错（带 pid）", () => {
+			if (!busyError) throw new Error("居然让 load 了");
+			if (!String(busyError.message).includes("另一个进程")) throw new Error(`message=${busyError.message}`);
+		});
+
+		let deleteBusyError = null;
+		try {
+			await ctx.request(methods.agent.session.delete, { sessionId: BIG_SESSION_ID });
+		} catch (error) {
+			deleteBusyError = error;
+		}
+		check("会话被别的进程占着 → session/delete 也拒", () => {
+			if (!deleteBusyError) throw new Error("居然让删了");
+		});
+		check("被占着的时候文件还在", () => {
+			if (!existsSync(bigFile)) throw new Error("文件没了");
+		});
+
+		// 放掉锁，接着往下走
+		rmSync(`${bigFile}.lock`, { force: true });
+
 		// 改名：会话不在跑 → 往会话文件追加 session_info 行
 		const renamed = await ctx.request(methods.agent.session.setTitle, {
 			sessionId: BIG_SESSION_ID,
@@ -250,6 +283,15 @@ try {
 		}
 		check("重复删同一个会话：客户端按成功处理（SDK 把 -32002 当成功）", () => {
 			if (deleteMissingError) throw new Error(`居然报错了：${deleteMissingError.message}`);
+		});
+
+		// 锁：load 过来的会话被我们这个进程（lyu-acp 子进程）占着；delete 之后放掉
+		check("load 之后会话被写上了锁（pid = lyu-acp 子进程）", () => {
+			const lock = JSON.parse(readFileSync(`${sessionFile}.lock`, "utf-8"));
+			if (lock.pid !== child.pid) throw new Error(`lock.pid=${lock.pid} 应为 ${child.pid}`);
+		});
+		check("delete 之后锁被放掉", () => {
+			if (existsSync(`${bigFile}.lock`)) throw new Error("锁文件还在");
 		});
 	});
 

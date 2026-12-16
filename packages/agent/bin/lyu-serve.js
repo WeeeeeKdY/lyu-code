@@ -28,6 +28,7 @@
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { activeLock, describeLock } from "./runtime/session-lock.js";
 import { appendSessionInfo, deleteSession, findSession, listSessions } from "./runtime/session-store.js";
 import { SessionRuntime } from "./runtime/session-runtime.js";
 
@@ -121,11 +122,23 @@ const server = createServer(async (req, res) => {
 		if (typeof body.sessionId === "string" && body.sessionId) {
 			const found = findSession(body.sessionId);
 			if (!found) return json(res, 404, { error: `找不到会话：${body.sessionId}` });
-			const { sessionId } = await runtime.createSession({
-				cwd: found.cwd || body.cwd,
-				sessionPath: found.path,
-			});
-			return json(res, 200, { sessionId });
+			// 别的进程占着就不许开（引擎没有锁，这一层只能我们挡）
+			const holder = activeLock(found.path);
+			if (holder && holder.pid !== process.pid) {
+				return json(res, 409, { error: `会话正在被另一个进程使用（${describeLock(holder)}）`, pid: holder.pid });
+			}
+			try {
+				const { sessionId } = await runtime.createSession({
+					cwd: found.cwd || body.cwd,
+					sessionPath: found.path,
+				});
+				return json(res, 200, { sessionId });
+			} catch (error) {
+				if (error?.name === "SessionBusyError") {
+					return json(res, 409, { error: error.message, pid: error.owner?.pid });
+				}
+				throw error;
+			}
 		}
 		if (typeof body.cwd !== "string" || !body.cwd) return json(res, 400, { error: "缺 cwd" });
 		const { sessionId } = await runtime.createSession({ cwd: body.cwd, model: body.model });
@@ -210,7 +223,12 @@ const server = createServer(async (req, res) => {
 		const id = parts[1];
 		// ?history=1：连会话文件一起删（不可逆）。不带参数只停进程 —— 会话还在磁盘上，下次还能 list/load。
 		if (url.searchParams.get("history") === "1") {
-			if (!findSession(id)) return json(res, 404, { error: `找不到会话：${id}` });
+			const found = findSession(id);
+			if (!found) return json(res, 404, { error: `找不到会话：${id}` });
+			const holder = activeLock(found.path);
+			if (holder && holder.pid !== process.pid) {
+				return json(res, 409, { error: `会话正在被另一个进程使用（${describeLock(holder)}）`, pid: holder.pid });
+			}
 			if (runtime.hasSession(id)) await runtime.disposeSessionAndWait(id);
 			if (!deleteSession(id)) return json(res, 404, { error: `删不掉会话文件：${id}` });
 			return json(res, 200, { ok: true, deleted: true });

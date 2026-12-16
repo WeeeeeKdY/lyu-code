@@ -131,6 +131,19 @@ lyu serve --port 8790 --host 127.0.0.1     # 默认 8790 / 127.0.0.1
 `session/delete` 服务端对不存在的会话回 `-32002`，但 ACP 客户端 SDK 把它**当成功**处理
 （「删一个本来就不存在的会话，结果状态一样」），所以客户端侧不会再抛。
 
+## 会话占用（单写者声明）
+
+引擎的 session-manager **没有锁** —— 同一份 jsonl 可以被两个进程同时追加写（上下文树会交错）。
+所以传输层自己挡一层：谁打开会话，谁在旁边写一个 `<会话文件>.lock`（`{pid, startedAt, sessionId, cwd}`），
+关闭时删掉（`bin/runtime/session-lock.js`）。
+
+- 打开前看有没有**活着的**持有者（`process.kill(pid, 0)`）：有 → 拒绝；
+  持有者进程已死 → 视为陈旧锁，直接接管（引擎崩溃留下的锁不用手动清）
+- ACP：`session/load` / `session/resume` → `-32000`（data 带 `pid`）；`session/delete` 同样拒
+- HTTP：`POST /sessions { sessionId }` 与 `DELETE /sessions/:id?history=1` → `409`
+- 写锁失败不阻断使用（锁是保护，不是准入）
+- 边界：只在**走我们传输层的进程之间**有效。直接 `lyu` TUI 打开同一个会话不受约束（引擎自身无锁）
+
 ## 测试
 
 不需要 LLM（假引擎 `test/fake-rpc-engine.mjs` 只说 RPC 协议）：
@@ -139,8 +152,9 @@ lyu serve --port 8790 --host 127.0.0.1     # 默认 8790 / 127.0.0.1
 cd packages/agent
 node test/token-estimate.test.mjs   # roadmap #2 的两条补丁
 node test/acp.e2e.mjs               # 用官方 ACP 客户端 SDK 走真协议（含审批 4 个场景）
-node test/serve.e2e.mjs             # HTTP + SSE（含审批、GET /sessions、404）
-node test/session-load.e2e.mjs      # session/list/load/resume/set_title/delete（含大文件标题）
+node test/serve.e2e.mjs             # HTTP + SSE（含审批、GET /sessions、404、409 占用）
+node test/session-lock.test.mjs     # 会话占用声明（claim / 陈旧锁 / 只删自己那份）
+node test/session-load.e2e.mjs      # session/list/load/resume/set_title/delete（含大文件标题、占用拒载）
 ```
 
 ## 还没做的

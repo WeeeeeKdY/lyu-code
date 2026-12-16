@@ -25,6 +25,7 @@
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import { RpcClient } from "./rpc-client.js";
+import { claimSessionLock, releaseSessionLock, SessionBusyError } from "./session-lock.js";
 
 /** 审批没人回话就等这么久，然后按拒绝回（别让引擎无限挂着）。 */
 const PERMISSION_TIMEOUT_MS = Number(process.env.LYU_PERMISSION_TIMEOUT_MS ?? 120_000);
@@ -187,6 +188,7 @@ export class SessionRuntime extends EventEmitter {
 		});
 		client.on("stderr", (text) => this.emit("event", { sessionId: session.id, type: "stderr", text }));
 		client.on("exit", ({ code, signal }) => {
+			releaseSessionLock(session.sessionFile);
 			for (const { timer } of session.pendingPermissions.values()) clearTimeout(timer);
 			session.pendingPermissions.clear();
 			const settle = session.onSettled;
@@ -219,7 +221,17 @@ export class SessionRuntime extends EventEmitter {
 			// 引擎没回 get_state（假引擎/启动失败）：保留临时 id，不影响后续
 		}
 
-		return { sessionId: session.id, cwd };
+		// 会话占用声明：别的进程占着就不许开（引擎没有锁，这一层只能我们挡）
+		if (session.sessionFile) {
+			const claimed = claimSessionLock(session.sessionFile, { sessionId: session.id, cwd });
+			if (!claimed.ok) {
+				this.sessions.delete(session.id);
+				session.client.close();
+				throw new SessionBusyError(session.sessionFile, claimed.owner);
+			}
+		}
+
+		return { sessionId: session.id, cwd, sessionFile: session.sessionFile };
 	}
 
 	/** 这个会话是不是正在本进程里跑着。 */
@@ -330,6 +342,7 @@ export class SessionRuntime extends EventEmitter {
 		for (const { timer } of session.pendingPermissions.values()) clearTimeout(timer);
 		session.pendingPermissions.clear();
 		this.sessions.delete(sessionId);
+		releaseSessionLock(session.sessionFile);
 		session.client.close();
 	}
 

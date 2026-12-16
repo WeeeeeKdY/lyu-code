@@ -303,6 +303,25 @@ console.log("\n场景 4：会话文件管理（title / history 删除）");
 	const port = 18600 + (process.pid % 2000);
 	const { base, child } = await startServer(port, { LYU_CODING_AGENT_DIR: agentDir });
 	try {
+		// 占用声明：别的进程占着 → 接管和删文件都 409
+		writeFileSync(`${file}.lock`, JSON.stringify({ pid: 1, startedAt: "2026-12-16T00:00:00.000Z" }));
+		const busyResume = await fetch(`${base}/sessions`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ sessionId }),
+		});
+		check("会话被别的进程占着 → POST /sessions {sessionId} 返回 409", () => {
+			if (busyResume.status !== 409) throw new Error(`status=${busyResume.status}`);
+		});
+		const busyDelete = await fetch(`${base}/sessions/${sessionId}?history=1`, { method: "DELETE" });
+		check("会话被别的进程占着 → DELETE ?history=1 返回 409", () => {
+			if (busyDelete.status !== 409) throw new Error(`status=${busyDelete.status}`);
+		});
+		check("409 之后文件还在", () => {
+			if (!existsSync(file)) throw new Error("文件没了");
+		});
+		rmSync(`${file}.lock`, { force: true });
+
 		const listed = await (await fetch(`${base}/sessions`)).json();
 		check("GET /sessions 列出磁盘上的会话（标题取第一条用户发言）", () => {
 			const s = listed.sessions.find((x) => x.sessionId === sessionId);

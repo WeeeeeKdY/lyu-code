@@ -31,6 +31,12 @@ function sessionIdFromArgv(argv) {
 }
 
 const SESSION_ID = sessionIdFromArgv(process.argv.slice(2)) ?? process.env.FAKE_RPC_SESSION_ID ?? "fake-session-1";
+/** 带 --session <文件> 时，get_state 的 sessionFile 就是它（真实落点，锁会写在旁边）。 */
+function sessionFileFromArgv(argv) {
+	const index = argv.indexOf("--session");
+	return index >= 0 ? String(argv[index + 1] ?? "") : null;
+}
+const SESSION_FILE = sessionFileFromArgv(process.argv.slice(2));
 let sessionName = process.env.FAKE_RPC_SESSION_NAME ?? "\u5047\u4f1a\u8bdd";
 
 function reply(id, command, data) {
@@ -162,7 +168,7 @@ rl.on("line", (line) => {
 	if (record.type === "get_state") {
 		reply(record.id, "get_state", {
 			sessionId: SESSION_ID,
-			sessionFile: `/tmp/fake-sessions/${SESSION_ID}.jsonl`,
+			sessionFile: SESSION_FILE ?? `/tmp/fake-sessions/${SESSION_ID}.jsonl`,
 			sessionName,
 			messageCount: messages.length,
 		});
