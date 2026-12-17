@@ -107,6 +107,11 @@ export function feedbackMessage(feedback: string, file: string): string {
 	].join("\n");
 }
 
+/** Approve without notes: the reader said "go", so the agent must hear it. */
+export function approvedMessage(file: string): string {
+	return [`[plannotator] 已批准 —— ${file}`, "", "读者点了 Approve，没有额外批注。按上面的方案继续。"].join("\n");
+}
+
 interface State {
 	armed: boolean;
 	/** A page is open and waiting; drop further candidates. */
@@ -144,6 +149,21 @@ export default function plannotatorAutoExtension(pi: PiAutoApi): void {
 				state.pending = false;
 				if (outcome.timedOut) {
 					state.skipped = "review timed out; page closed";
+					return;
+				}
+				// Approve is a decision, not silence. 之前这里只看 hasFeedback ——
+				// 「点了 Approve 但没写批注」被当成「关了没发东西」丢掉了，于是点了没反应。
+				if (outcome.approved) {
+					state.reviews += 1;
+					state.justDelivered = true;
+					ctx.ui?.notify?.(
+						outcome.hasFeedback ? "plannotator: 已批准（带批注）" : "plannotator: 已批准",
+						"info",
+					);
+					pi.sendUserMessage?.(
+						outcome.hasFeedback ? feedbackMessage(outcome.feedback, file) : approvedMessage(file),
+						{ deliverAs: "followUp" },
+					);
 					return;
 				}
 				if (!outcome.hasFeedback) {
