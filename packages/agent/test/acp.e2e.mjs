@@ -250,6 +250,46 @@ console.log("\n场景 6：模型清单 + 切换");
 	check("切完模型 turn 照旧跑完", () => {
 		if (r.stopReason !== "end_turn") throw new Error(String(r.stopReason));
 	});
+	check("configOptions 里有一个 category=model 的 select", () => {
+		const options = r.session?.configOptions ?? [];
+		const model = options.find((option) => option.category === "model");
+		if (!model) throw new Error(JSON.stringify(options).slice(0, 200));
+		if (model.type !== "select") throw new Error("type=" + model.type);
+		const values = (model.options ?? []).map((option) => option.value);
+		if (values.join(",") !== "fake/alpha-1,other/beta-2") throw new Error(values.join(","));
+		if (model.currentValue !== "fake/alpha-1") throw new Error(String(model.currentValue));
+	});
+}
+
+// ── 7. session/set_config_option：插件的 ACP provider 走的是这条 ───
+console.log("\n场景 7：session/set_config_option 切模型");
+{
+	const r = await runSession({
+		afterNew: async (ctx, sessionId) =>
+			ctx.request(methods.agent.session.setConfigOption, {
+				sessionId,
+				configId: "model",
+				value: "other/beta-2",
+			}),
+	});
+
+	check("响应里回了 configOptions", () => {
+		const options = r.setModelResult?.configOptions ?? [];
+		if (!Array.isArray(options) || options.length === 0) {
+			throw new Error(JSON.stringify(r.setModelResult).slice(0, 200));
+		}
+	});
+	check("currentValue 已经变成切的那个", () => {
+		const model = (r.setModelResult.configOptions ?? []).find((option) => option.category === "model");
+		if (model?.currentValue !== "other/beta-2") throw new Error(String(model?.currentValue));
+	});
+	check("引擎真收到了 set_model（provider=other, modelId=beta-2）", () => {
+		const lines = r.engineLog.trim().split("\n").map((l) => JSON.parse(l));
+		const call = lines.find((l) => l.type === "set_model");
+		if (!call || call.provider !== "other" || call.modelId !== "beta-2") {
+			throw new Error(JSON.stringify(call));
+		}
+	});
 }
 
 if (failed > 0) {

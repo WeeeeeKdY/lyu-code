@@ -175,35 +175,60 @@ export function createAcpAgent({ runtime, version }) {
 	}
 
 	/**
-	 * `session/new`（以及 load / resume）返回里的 `models`。
+	 * 会话的模型状态：同时给两种 ACP 形状。
 	 *
-	 * 客户端（桌面端）就是从这里推导模型列表的（deriveModelDefinitionsFromACP）；
-	 * 不带这个字段，它的模型选择器就只有一个空列表。拿不到就不带 —— 宁可没列表，
-	 * 也不要一个写错的默认。
+	 * - `models`（SessionModelState）—— 规范里的模型状态，paseo 的 acp-agent 读它；
+	 * - `configOptions` 里 category="model" 的 select —— **插件的 ACP provider 只读这个**
+	 *   （@getpaseo/plugin/server/acp 的 connection.ts: toProviderCatalog 只看 configOptions，
+	 *   不看 response.models）—— 不给它，桌面的「Lyu (serve)」provider 就永远是 Models: 0。
+	 *
+	 * 拿不到模型就不返回 —— 宁可没列表，也不要一个写错的默认。
 	 */
-	async function modelsPayload(sessionId) {
+	async function modelState(sessionId) {
 		try {
 			const { models, current } = await runtime.models(sessionId);
 			if (!models.length) return undefined;
-			const availableModels = models.map((model) => ({
-				modelId: encodeModelId(model),
+			const options = models.map((model) => ({
+				value: encodeModelId(model),
 				name: model.name ?? model.id,
 				...(model.contextWindow ? { description: `${Math.round(model.contextWindow / 1000)}K context` } : {}),
 			}));
-			const currentId = current?.provider && current?.id ? encodeModelId(current) : null;
+			const currentId = current?.provider && current?.id ? encodeModelId(current) : options[0].value;
 			return {
-				currentModelId: currentId ?? availableModels[0].modelId,
-				availableModels,
+				models: {
+					currentModelId: currentId,
+					availableModels: options.map((option) => ({
+						modelId: option.value,
+						name: option.name,
+						...(option.description ? { description: option.description } : {}),
+					})),
+				},
+				configOptions: [
+					{
+						id: "model",
+						name: "Model",
+						description: "本会话用哪个模型",
+						category: "model",
+						type: "select",
+						currentValue: currentId,
+						options,
+					},
+				],
 			};
 		} catch {
 			return undefined;
 		}
 	}
 
+	/** 把 modelState 捣成 session/new、load、resume 返回里那几个字段。 */
+	function modelFields(state) {
+		return state ? { models: state.models, configOptions: state.configOptions } : {};
+	}
+
 	app.onRequest(methods.agent.session.new, async ({ params }) => {
 		const { sessionId } = await runtime.createSession({ cwd: params.cwd });
-		const models = await modelsPayload(sessionId);
-		return { sessionId, ...(models ? { models } : {}) };
+		const state = await modelState(sessionId);
+		return { sessionId, ...modelFields(state) };
 	});
 
 	app.onRequest(methods.agent.session.list, ({ params }) => {
@@ -248,15 +273,32 @@ export function createAcpAgent({ runtime, version }) {
 			if (!connection) break;
 			await connection.client.notify(methods.client.session.update, { sessionId, update }).catch(() => {});
 		}
-		const models = await modelsPayload(sessionId);
-		return models ? { models } : {};
+		const models = await modelState(sessionId);
+		return modelFields(models);
 	});
 
 	// resume：接管旧会话但不重放历史（给「能续上、但不想重放」的客户端）
 	app.onRequest(methods.agent.session.resume, async ({ params }) => {
 		const { sessionId } = await attachExistingSession(params.sessionId, params.cwd);
-		const models = await modelsPayload(sessionId);
-		return models ? { models } : {};
+		const models = await modelState(sessionId);
+		return modelFields(models);
+	});
+
+	/**
+	 * 切模型（稳定 ACP 路线：configOptions 里的 select）。
+	 * 插件 ACP provider 的模型选择器走的就是这条：session/set_config_option。
+	 */
+	app.onRequest(methods.agent.session.setConfigOption, async ({ params }) => {
+		const configId = String(params.configId ?? "");
+		if (configId !== "model") throw RequestError.invalidParams(undefined, `不认识的配置项：${configId}`);
+		const sessionId = String(params.sessionId ?? "");
+		const decoded = decodeModelId(params.value);
+		if (!decoded) throw RequestError.invalidParams(undefined, "model 形如 provider/model-id");
+		const state = await (async () => {
+			await runtime.setModel(sessionId, decoded.provider, decoded.modelId);
+			return modelState(sessionId);
+		})();
+		return { configOptions: state?.configOptions ?? [] };
 	});
 
 	// 切模型。ACP 的 `session/set_model` 还是 unstable 方法（本引擎的 SDK 没有它的常量），
