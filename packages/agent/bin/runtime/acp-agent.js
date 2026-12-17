@@ -7,7 +7,8 @@
  *
  * ACP 的形态（@agentclientprotocol/sdk v1）：
  *   initialize         → 返回 capabilities（loadSession / sessionCapabilities.list）
- *   session/new        → { sessionId }
+ *   session/new        → { sessionId, models } —— models 是模型选择器的唯一来源
+ *   session/set_model  → 切模型（unstable ACP 方法；引擎 set_model 要 provider + modelId）
  *   session/list       → 列磁盘上的历史会话（session-store.js）
  *   session/load       → 接管旧会话并重放历史（session/update）
  *   session/resume     → 接管旧会话但不重放历史
@@ -158,9 +159,51 @@ export function createAcpAgent({ runtime, version }) {
 		};
 	});
 
+	/**
+	 * ACP 的模型 id 是一个字符串，引擎的模型是 (provider, id) 一对。
+	 * 所以对外一律用 `provider/id` 编码，回来再拆开（引擎的 set_model 要两个参数）。
+	 */
+	function encodeModelId(model) {
+		return `${model.provider}/${model.id}`;
+	}
+
+	function decodeModelId(modelId) {
+		const raw = String(modelId ?? "");
+		const slash = raw.indexOf("/");
+		if (slash <= 0 || slash === raw.length - 1) return null;
+		return { provider: raw.slice(0, slash), modelId: raw.slice(slash + 1) };
+	}
+
+	/**
+	 * `session/new`（以及 load / resume）返回里的 `models`。
+	 *
+	 * 客户端（桌面端）就是从这里推导模型列表的（deriveModelDefinitionsFromACP）；
+	 * 不带这个字段，它的模型选择器就只有一个空列表。拿不到就不带 —— 宁可没列表，
+	 * 也不要一个写错的默认。
+	 */
+	async function modelsPayload(sessionId) {
+		try {
+			const { models, current } = await runtime.models(sessionId);
+			if (!models.length) return undefined;
+			const availableModels = models.map((model) => ({
+				modelId: encodeModelId(model),
+				name: model.name ?? model.id,
+				...(model.contextWindow ? { description: `${Math.round(model.contextWindow / 1000)}K context` } : {}),
+			}));
+			const currentId = current?.provider && current?.id ? encodeModelId(current) : null;
+			return {
+				currentModelId: currentId ?? availableModels[0].modelId,
+				availableModels,
+			};
+		} catch {
+			return undefined;
+		}
+	}
+
 	app.onRequest(methods.agent.session.new, async ({ params }) => {
 		const { sessionId } = await runtime.createSession({ cwd: params.cwd });
-		return { sessionId };
+		const models = await modelsPayload(sessionId);
+		return { sessionId, ...(models ? { models } : {}) };
 	});
 
 	app.onRequest(methods.agent.session.list, ({ params }) => {
@@ -205,12 +248,29 @@ export function createAcpAgent({ runtime, version }) {
 			if (!connection) break;
 			await connection.client.notify(methods.client.session.update, { sessionId, update }).catch(() => {});
 		}
-		return {};
+		const models = await modelsPayload(sessionId);
+		return models ? { models } : {};
 	});
 
 	// resume：接管旧会话但不重放历史（给「能续上、但不想重放」的客户端）
 	app.onRequest(methods.agent.session.resume, async ({ params }) => {
-		await attachExistingSession(params.sessionId, params.cwd);
+		const { sessionId } = await attachExistingSession(params.sessionId, params.cwd);
+		const models = await modelsPayload(sessionId);
+		return models ? { models } : {};
+	});
+
+	// 切模型。ACP 的 `session/set_model` 还是 unstable 方法（本引擎的 SDK 没有它的常量），
+	// 所以按字符串注册，并给它一个透传的 params parser。
+	app.onRequest("session/set_model", (value) => value ?? {}, async ({ params }) => {
+		const sessionId = String(params.sessionId ?? "");
+		if (!sessionId) throw RequestError.invalidParams(undefined, "sessionId 不能为空");
+		const decoded = decodeModelId(params.modelId);
+		if (!decoded) throw RequestError.invalidParams(undefined, "modelId 形如 provider/model-id");
+		try {
+			await runtime.setModel(sessionId, decoded.provider, decoded.modelId);
+		} catch (error) {
+			throw new RequestError(-32000, error instanceof Error ? error.message : String(error));
+		}
 		return {};
 	});
 

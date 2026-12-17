@@ -261,6 +261,37 @@ export class SessionRuntime extends EventEmitter {
 		return true;
 	}
 
+	/**
+	 * 这个会话能用的模型 + 当前那个。
+	 *
+	 * ACP 的 `session/new` 要在返回里带 `models`（`availableModels` / `currentModelId`），
+	 * 客户端（桌面端）的模型选择器才有选项 —— 不带就是「Models: 0」。
+	 * 引擎两句话就能答：`get_available_models` 给全量、`get_state` 给当前。
+	 */
+	async models(sessionId) {
+		const session = this.sessions.get(sessionId);
+		if (!session) throw new Error(`没有这个会话：${sessionId}`);
+		const [data, state] = await Promise.all([
+			session.client.request("get_available_models", {}, { timeoutMs: 15_000 }),
+			// 拿不到当前模型不影响列表 —— 客户端会用第一条当默认
+			session.client.request("get_state", {}, { timeoutMs: 15_000 }).catch(() => null),
+		]);
+		return {
+			models: Array.isArray(data?.models) ? data.models : [],
+			current: state?.model ?? null,
+		};
+	}
+
+	/**
+	 * 换模型。引擎的 `set_model` 要 provider + modelId 两个参数（不是 "provider/id" 一个）。
+	 */
+	async setModel(sessionId, provider, modelId) {
+		const session = this.sessions.get(sessionId);
+		if (!session) throw new Error(`没有这个会话：${sessionId}`);
+		const data = await session.client.request("set_model", { provider, modelId }, { timeoutMs: 15_000 });
+		return data ?? null;
+	}
+
 	/** 读历史消息（`session/load` 重放用）。 */
 	async messages(sessionId) {
 		const session = this.sessions.get(sessionId);

@@ -37,7 +37,7 @@ function check(name, fn) {
  * @param {Record<string,string>} [options.env] 额外环境变量（FAKE_RPC_CONFIRM 等）
  * @param {(params: any) => any} [options.permission] 收到 session/request_permission 时怎么回
  */
-async function runSession({ env = {}, permission } = {}) {
+async function runSession({ env = {}, permission, afterNew } = {}) {
 	const logFile = path.join(tmpdir(), `lyu-acp-e2e-${process.pid}-${Math.random().toString(36).slice(2)}.log`);
 	const child = spawn(process.execPath, [acpBin], {
 		env: { ...process.env, LYU_ACP_ENGINE: fakeEngine, FAKE_RPC_LOG: logFile, ...env },
@@ -60,11 +60,16 @@ async function runSession({ env = {}, permission } = {}) {
 	let init;
 	let sessionId;
 	let stopReason;
+	let session;
+	let setModelResult;
 	try {
 		await app.connectWith(stream, async (ctx) => {
 			init = await ctx.request(methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION });
-			const session = await ctx.request(methods.agent.session.new, { cwd: here, mcpServers: [] });
+			session = await ctx.request(methods.agent.session.new, { cwd: here, mcpServers: [] });
 			sessionId = session.sessionId;
+			if (afterNew) {
+				setModelResult = await afterNew(ctx, sessionId, session);
+			}
 			const result = await ctx.request(methods.agent.session.prompt, {
 				sessionId,
 				prompt: [{ type: "text", text: "hi" }],
@@ -83,7 +88,7 @@ async function runSession({ env = {}, permission } = {}) {
 	}
 	rmSync(logFile, { force: true });
 
-	return { init, sessionId, stopReason, updates, permissionRequests, engineLog };
+	return { init, sessionId, session, setModelResult, stopReason, updates, permissionRequests, engineLog };
 }
 
 // ── 1. 普通一个 turn ─────────────────────────────────────────────
@@ -206,6 +211,44 @@ console.log("\n场景 5：同一条规则连着问两次，第一次就选「本
 		const answers = lines.filter((l) => l.type === "__fake_confirm");
 		if (answers.length !== 2) throw new Error(`假引擎只看到 ${answers.length} 次`);
 		if (answers.some((a) => a.confirmed !== true)) throw new Error(JSON.stringify(answers));
+	});
+}
+
+// ── 6. 模型：session/new 带清单，session/set_model 能切 ──────────
+console.log("\n场景 6：模型清单 + 切换");
+{
+	const r = await runSession({
+		afterNew: async (ctx, sessionId) =>
+			ctx.request("session/set_model", { sessionId, modelId: "other/beta-2" }),
+	});
+
+	check("session/new 返回了 models", () => {
+		if (!r.session?.models) throw new Error(`session=${JSON.stringify(r.session)}`);
+	});
+	check("availableModels 两条，modelId 是 provider/id 编码", () => {
+		const ids = (r.session.models.availableModels ?? []).map((m) => m.modelId);
+		if (ids.join(",") !== "fake/alpha-1,other/beta-2") throw new Error(ids.join(","));
+	});
+	check("currentModelId 是引擎 get_state 里那个", () => {
+		if (r.session.models.currentModelId !== "fake/alpha-1") {
+			throw new Error(String(r.session.models.currentModelId));
+		}
+	});
+	check("availableModels 带得可读名字", () => {
+		const first = r.session.models.availableModels[0];
+		if (first.name !== "Fake Alpha 1") throw new Error(String(first.name));
+	});
+	check("session/set_model 成功了（没抛）", () => {
+		if (r.setModelResult === undefined) throw new Error("没有返回");
+	});
+	check("引擎收到的 set_model 带 provider + modelId 两个字段", () => {
+		const lines = r.engineLog.trim().split("\n").map((l) => JSON.parse(l));
+		const call = lines.find((l) => l.type === "set_model");
+		if (!call) throw new Error("假引擎没收到 set_model");
+		if (call.provider !== "other" || call.modelId !== "beta-2") throw new Error(JSON.stringify(call));
+	});
+	check("切完模型 turn 照旧跑完", () => {
+		if (r.stopReason !== "end_turn") throw new Error(String(r.stopReason));
 	});
 }
 

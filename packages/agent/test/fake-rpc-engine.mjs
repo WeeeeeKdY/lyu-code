@@ -5,8 +5,10 @@
  *
  *   prompt        → 回 response，然后流式吐 text_delta ×2 + 一次 tool 调用 + agent_settled
  *   abort         → 回 response，然后 agent_settled{aborted:true}
- *   get_state     → { sessionId, sessionFile, sessionName, messageCount }
+ *   get_state     → { sessionId, sessionFile, sessionName, messageCount, model }
  *   get_messages  → { messages: [...] }（固定的三条，给 session/load 重放用）
+ *   get_available_models → { models: [...] }（两条，跨两个 provider）
+ *   set_model     → { ...selected }（provider + modelId 找不到就报错）
  *
  * FAKE_RPC_CONFIRM=1 时，turn 开头先发一条 extension_ui_request（method=confirm）等回话，
  * 拿到 `extension_ui_response` 才继续 —— 模拟 guard 的 ctx.ui.confirm。用户拒了就不跑工具。
@@ -55,6 +57,13 @@ const pendingConfirms = new Map();
 
 /** 会话里攒下来的消息（供 get_messages 返回） */
 const messages = [];
+
+/** 假模型表：两个 provider，验证 ACP 那边要用 provider/id 编码。 */
+const MODELS = [
+	{ id: "alpha-1", provider: "fake", name: "Fake Alpha 1", contextWindow: 200_000 },
+	{ id: "beta-2", provider: "other", name: "Other Beta 2", contextWindow: 128_000 },
+];
+let currentModel = MODELS[0];
 
 function askConfirm(title, message) {
 	const id = `ui-${randomUUID()}`;
@@ -171,7 +180,32 @@ rl.on("line", (line) => {
 			sessionFile: SESSION_FILE ?? `/tmp/fake-sessions/${SESSION_ID}.jsonl`,
 			sessionName,
 			messageCount: messages.length,
+			model: currentModel,
 		});
+		return;
+	}
+	if (record.type === "get_available_models") {
+		reply(record.id, "get_available_models", { models: MODELS });
+		return;
+	}
+	if (record.type === "set_model") {
+		const found = MODELS.find((m) => m.provider === record.provider && m.id === record.modelId);
+		if (!found) {
+			if (record.id !== undefined) {
+				process.stdout.write(
+					`${JSON.stringify({
+						id: record.id,
+						type: "response",
+						command: "set_model",
+						success: false,
+						error: `Model not found: ${record.provider}/${record.modelId}`,
+					})}\n`,
+				);
+			}
+			return;
+		}
+		currentModel = found;
+		reply(record.id, "set_model", found);
 		return;
 	}
 	if (record.type === "set_session_name") {
