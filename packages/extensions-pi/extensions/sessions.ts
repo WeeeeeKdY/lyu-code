@@ -243,6 +243,8 @@ export default function sessionsExtension(pi: any) {
 		async execute(
 			_toolCallId: string,
 			params: { cwd?: string; limit?: number; live_only?: boolean },
+			_signal?: unknown,
+			_onUpdate?: unknown,
 			ctx?: any,
 		) {
 			try {
@@ -347,6 +349,8 @@ export default function sessionsExtension(pi: any) {
 		async execute(
 			_toolCallId: string,
 			params: { session_id: string; message: string; timeout_seconds?: number },
+			_signal?: unknown,
+			_onUpdate?: unknown,
 			ctx?: any,
 		) {
 			try {
@@ -444,6 +448,8 @@ export default function sessionsExtension(pi: any) {
 		async execute(
 			_toolCallId: string,
 			params: { session_id: string; message: string },
+			_signal?: unknown,
+			_onUpdate?: unknown,
 			ctx?: any,
 		) {
 			try {

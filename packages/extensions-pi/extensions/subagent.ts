@@ -34,6 +34,8 @@ export default function subagentExtension(pi: any) {
 		async execute(
 			_toolCallId: string,
 			params: { prompt: string; timeout_seconds?: number; model?: string; no_tools?: boolean },
+			_signal?: unknown,
+			_onUpdate?: unknown,
 			ctx?: any,
 		) {
 			const prompt = String(params?.prompt ?? "").trim();

@@ -58,7 +58,13 @@ const tools = new Map<string, any>();
 const commands = new Map<string, any>();
 const hooks = new Map<string, any>();
 sessionsExtension({
-	registerTool: (def: any) => tools.set(def.name, def),
+	// 引擎调用扩展工具的真实签名是 (toolCallId, params, signal, onUpdate, ctx) ——
+	// 测试里沿用 (id, params, ctx) 的简写，这里转换一次，顺带钉住参数顺序。
+	registerTool: (def: any) =>
+		tools.set(def.name, {
+			...def,
+			execute: (id: string, params: any, c: any) => def.execute(id, params, undefined, undefined, c),
+		}),
 	registerCommand: (name: string, def: any) => commands.set(name, def),
 	on: (event: string, handler: any) => hooks.set(event, handler),
 });

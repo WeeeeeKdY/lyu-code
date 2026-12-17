@@ -68,6 +68,8 @@ export default function todoExtension(pi: any) {
 		async execute(
 			_toolCallId: string,
 			params: { action: string; text?: string; id?: number; status?: string },
+			_signal?: unknown,
+			_onUpdate?: unknown,
 			ctx?: any,
 		) {
 			const action = String(params?.action ?? "").trim();
