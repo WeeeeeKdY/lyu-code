@@ -29,6 +29,7 @@ import { join } from "node:path";
 import { agentDir, loadPlannotatorConfig, type PlannotatorConfig } from "../src/config.ts";
 import type { AgentEndEventLike, AgentMessageLike, CtxLike, InputEventLike, PiAutoApi } from "../src/pi-types.ts";
 import { annotateAndWait, plannotatorBin } from "../src/plannotator.ts";
+import { enableT3BrowserForPlannotator } from "../src/t3-browser.ts";
 import { isTriggerInput, looksLikePlan } from "../src/triggers.ts";
 
 /** Where reviewed drafts are kept (one file per review, pruned by count). */
@@ -184,6 +185,10 @@ export default function plannotatorAutoExtension(pi: PiAutoApi): void {
 	pi.on("session_start", (_event, ctx) => {
 		try {
 			config = loadPlannotatorConfig(ctx.cwd);
+			// 在 t3code 的会话里，把审查页开进 t3code 的内置浏览器（不设就是系统浏览器）。
+			// 必须在这里设：plannotator 开页时读的是进程 env，而它的任何入口
+			// （我们的 auto、官方的 /plannotator-*、plannotator 工具）都读这个变量。
+			enableT3BrowserForPlannotator();
 			state.armed = false;
 			state.pending = false;
 			state.justDelivered = false;
