@@ -42,7 +42,8 @@ lyu acp --model gpt-6.2-sol
 ```
 
 ACP 方法：`initialize` / `session/new` / `session/list` / `session/load` / `session/resume` /
-`session/set_title` / `session/delete` / `session/prompt` / `session/cancel`。
+`session/set_title` / `session/delete` / `session/prompt` / `session/cancel` /
+`session/set_config_option` / `session/set_model`。
 
 `initialize` 声明 `loadSession: true` 与 `sessionCapabilities: { list, resume, title, delete }`。
 事件映射：
@@ -132,6 +133,29 @@ lyu serve --port 8790 --host 127.0.0.1     # 默认 8790 / 127.0.0.1
 两个坑：`methods.agent.session` 里是 `setTitle`（camelCase，不是 `set_title`）；
 `session/delete` 服务端对不存在的会话回 `-32002`，但 ACP 客户端 SDK 把它**当成功**处理
 （「删一个本来就不存在的会话，结果状态一样」），所以客户端侧不会再抛。
+
+## 模型：`models` + `configOptions` 两种形状都得给
+
+`session/new`（以及 `load` / `resume`）的返回里同时带两样：
+
+| 形状 | 谁读它 |
+|---|---|
+| `models: { currentModelId, availableModels: [{ modelId, name }] }` | ACP 规范的模型状态；paseo 的 `acp-agent.ts` 用 `deriveModelDefinitionsFromACP` 读它 |
+| `configOptions` 里 `category: "model"` 的 `select` | **`@getpaseo/plugin/server/acp` 只读这个**（`connection.ts: toProviderCatalog` 不看 `response.models`） |
+
+两样都要给：只给 `models`，桌面端「Lyu (serve)」那个 provider 会一直显示 **Models: 0**
+（实测就是这个坑），因为插件那条路是从 `configOptions` 里 `selectOptions(modelOption(options))`
+推的。模型 id 对外统一用 `provider/model-id` 编码（引擎的 `set_model` 要 provider + modelId 两个参数），
+回来再拆开。
+
+切模型两条路都接：
+
+| 方法 | 说明 |
+|---|---|
+| `session/set_config_option`（`{sessionId, configId: "model", value}`） | 稳定路线，插件/桌面端模型选择器走这条；回新的 `configOptions` |
+| `session/set_model`（`{sessionId, modelId}`） | ACP 的 unstable 方法（本引擎 SDK 没它的常量，按字符串注册 + 透传 parser） |
+
+两条都落到引擎 RPC `set_model`，失败时 `availableModels` 原样保留（不假装切成功）。
 
 ## 一个 `lyu serve`，两种协议：ACP over HTTP / WebSocket
 
