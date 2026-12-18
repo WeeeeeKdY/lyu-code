@@ -54,10 +54,11 @@ export function resetAgentDirCache(): void {
  * 否则就是「写了但不生效」。没设环境变量时一律 `~/.lyu/agent`，不存在就建。
  */
 export function lyuAgentDir(): string {
-	for (const key of ["LYU_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"]) {
-		const value = process.env[key];
-		if (value) return value.startsWith("~") ? join(homedir(), value.slice(1)) : value;
-	}
+	// 只认自己的变量。`PI_CODING_AGENT_DIR` 是 pi 的——以前也认，结果有人把它指向
+	// `~/.pi/agent` 跑 lyu，`lyu init` 就把 models.json 写进了 pi 的目录（跨产品写别人的
+	// 配置，轻则串味重则撞车）。同一条教训在 bin/extension-registration.js 里也写了一遍。
+	const value = process.env.LYU_CODING_AGENT_DIR?.trim();
+	if (value) return value.startsWith("~") ? join(homedir(), value.slice(1)) : value;
 	return join(homedir(), ".lyu", "agent");
 }
 

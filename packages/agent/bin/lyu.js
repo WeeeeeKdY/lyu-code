@@ -17,45 +17,8 @@
  *
  * 任何失败都不拦启动：注册不了也要让人能用，但要在 stderr 说一声，别装作没事。
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
 import { resolveExtensionsPackage } from "./extensions-package.js";
-
-function agentDir() {
-	for (const key of ["LYU_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR", "PI_AGENT_DIR"]) {
-		if (process.env[key]) return process.env[key];
-	}
-	return join(homedir(), ".lyu", "agent");
-}
-
-function ensureRegistered(packageRoot) {
-	const dir = agentDir();
-	const file = join(dir, "settings.json");
-	let settings = {};
-	if (existsSync(file)) {
-		try {
-			settings = JSON.parse(readFileSync(file, "utf8"));
-		} catch (err) {
-			console.error(`[lyu] ${file} 不是合法 JSON，扩展包未注册：${err.message}`);
-			return;
-		}
-	}
-	const packages = Array.isArray(settings.packages) ? settings.packages : [];
-	const hit = packages.some((entry) =>
-		typeof entry === "string"
-			? resolve(dir, entry) === packageRoot
-			: entry?.source && resolve(dir, entry.source) === packageRoot,
-	);
-	if (hit) return;
-	try {
-		settings.packages = [...packages, packageRoot];
-		mkdirSync(dir, { recursive: true });
-		writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
-	} catch (err) {
-		console.error(`[lyu] 无法注册扩展包到 ${file}：${err.message}`);
-	}
-}
+import { ensureRegistered } from "./extension-registration.js";
 
 const found = resolveExtensionsPackage();
 if ("error" in found) {
