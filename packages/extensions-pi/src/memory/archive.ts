@@ -6,10 +6,13 @@
  * 越来越吵。归档之后活跃集只留还在用的，`archive.jsonl` 里的原文仍然可查
  * （「以前是怎么定的」本身是证据）。
  *
- * 判定（两条，都可调）：
+ * 判定（三条，都可调）：
  *   - superseded 且 supersededAt 超过 supersededDays 天 → 归档
  *   - active 且 createdAt 超过 minAgeDays 天、且 usage 里没有近期命中
  *     （lastHitAt 早于 staleDays 天，或者从来没命中过）→ 归档
+ *   - 时间规则跑完还是超过 maxActive 条 → 按「冷度」从最冷的开始砍（cap 兜底）
+ *     。为什么要有这条：staleDays 只管「多久没被用」，但要是每天都命中几百条，
+ *     活跃集照样能涨到几千条。上限保证活跃集有界，读盘/检索成本不会失控。
  *
  * 归档要**重写** records.jsonl / vectors.f32 / meta.json，因为它们必须行序对齐。
  * 先写临时文件再 rename，中途挂了也不会留下半截。
@@ -17,7 +20,7 @@
 
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { MEMORY_DIR, loadStore, memoryPaths } from "./store.ts";
+import { MEMORY_DIR, invalidateStoreCache, loadStore, memoryPaths } from "./store.ts";
 import { pruneUsage } from "./usage.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -29,6 +32,8 @@ export interface ArchiveOptions {
 	staleDays?: number;
 	/** 活跃记录多老之后才允许被归档（天） */
 	minAgeDays?: number;
+	/** 活跃集上限（条）；0 = 不限。时间规则跑完还超就按冷度砍最冷的 */
+	maxActive?: number;
 	now?: number;
 	/** 只算不落盘 */
 	dryRun?: boolean;
@@ -40,6 +45,8 @@ export interface ArchiveResult {
 	/** 归档原因计数 */
 	superseded: number;
 	stale: number;
+	/** 其中有多少条是因为活跃集超上限（cap）被砍的 */
+	capped: number;
 	/** 归档前后的活跃记录数（bytes 是 vectors.f32 的字节数） */
 	bytesBefore: number;
 	bytesAfter: number;
@@ -54,15 +61,24 @@ export interface ArchiveSettings {
 	supersededDays: number;
 	staleDays: number;
 	minAgeDays: number;
+	maxActive: number;
 }
 
-const DEFAULTS: ArchiveSettings = { supersededDays: 14, staleDays: 60, minAgeDays: 30 };
+/**
+ * 默认阈值。
+ *
+ * maxActive 定在 2000：按每天 27 条、staleDays=60 天算，稳态约 1600 条，
+ * 所以上限平时不会咬人；它管的是「天天都有命中」那种一路涨的情况。
+ * 2000 条的暴力余弦是几十毫秒量级，读盘已经被 loadStoreCached 变成 0。
+ */
+const DEFAULTS: ArchiveSettings = { supersededDays: 14, staleDays: 60, minAgeDays: 30, maxActive: 2000 };
 
 export function archiveSettings(options: ArchiveOptions = {}): ArchiveSettings {
 	return {
 		supersededDays: options.supersededDays ?? DEFAULTS.supersededDays,
 		staleDays: options.staleDays ?? DEFAULTS.staleDays,
 		minAgeDays: options.minAgeDays ?? DEFAULTS.minAgeDays,
+		maxActive: options.maxActive ?? DEFAULTS.maxActive,
 	};
 }
 
@@ -107,12 +123,50 @@ export function archiveStore(dir = MEMORY_DIR, options: ArchiveOptions = {}): Ar
 		}
 	}
 
+	// 上限兜底：时间规则跑完还超 maxActive，就按「冷度」从最冷的开始砍。
+	// 冷度 = 最后相关时刻 = max(最后命中时间, 创建时间)：刚记下来的记录 lastHitAt
+	// 必然是 0，只按命中时间排会把刚写的记忆先砍掉。
+	let capped = 0;
+	if (settings.maxActive > 0 && keepIdx.length > settings.maxActive) {
+		const coldness = (index: number): number => {
+			const record = store.records[index]!;
+			return Math.max(usage[record.id]?.lastHitAt ?? 0, record.createdAt);
+		};
+		// 太新的不砍（刚记下来还没来得及被用）；砍不动就保持超上限，下次再说
+		const candidates = keepIdx
+			.filter((index) => now - coldness(index) > settings.minAgeDays * DAY)
+			.sort((a, b) => coldness(a) - coldness(b) || a - b);
+		const need = keepIdx.length - settings.maxActive;
+		const capDrop = new Set(candidates.slice(0, need));
+		if (capDrop.size > 0) {
+			for (const index of keepIdx) {
+				if (capDrop.has(index)) {
+					dropIdx.push(index);
+					reasons.push("cap");
+					capped += 1;
+				}
+			}
+			// 重建 keepIdx，并保持 dropIdx[i] ↔ reasons[i] 对齐
+			const kept = keepIdx.filter((index) => !capDrop.has(index));
+			keepIdx.length = 0;
+			keepIdx.push(...kept);
+			const paired = dropIdx.map((index, k) => ({ index, reason: reasons[k]! }));
+			dropIdx.length = 0;
+			reasons.length = 0;
+			for (const entry of paired.sort((a, b) => a.index - b.index)) {
+				dropIdx.push(entry.index);
+				reasons.push(entry.reason);
+			}
+		}
+	}
+
 	const bytesBefore = existsSync(paths.vectors) ? store.vectors.byteLength : 0;
 	const result: ArchiveResult = {
 		archived: dropIdx.length,
 		kept: keepIdx.length,
 		superseded: reasons.filter((r) => r === "superseded").length,
 		stale: reasons.filter((r) => r === "stale").length,
+		capped,
 		bytesBefore,
 		bytesAfter: bytesBefore,
 		archivePath,
@@ -149,6 +203,8 @@ export function archiveStore(dir = MEMORY_DIR, options: ArchiveOptions = {}): Ar
 		dir,
 	);
 	writeMeta(dir, store, result);
+	// records / vectors 都被重写了：读盘缓存必须作废
+	invalidateStoreCache(dir);
 	result.changed = true;
 	return result;
 }

@@ -6,6 +6,9 @@
  *
  * 为什么不做向量库：实测 2000 条暴力余弦 1ms、10000 条 10ms。这个量级下 faiss /
  * Qdrant / Chroma 全是负担。
+ *
+ * 有没有缓存：读路径走 `loadStoreCached()`（按文件签名失效），写路径走 `loadStore()`。
+ * 见下面「读盘缓存」那一段。
  */
 
 import { createHash } from "node:crypto";
@@ -150,6 +153,83 @@ export function loadStore(dir = MEMORY_DIR): LoadedStore {
 	return { records, vectors, dim };
 }
 
+// ─── 读盘缓存 ──────────────────────────────────────────────────────
+
+/**
+ * 为什么要有缓存：`loadStore()` 把 records.jsonl 整个读进来逐行 JSON.parse，
+ * 再把 vectors.f32 整块 copy 成 Float32Array。实测 136 条 11ms —— 一年后
+ * （~1 万条）就是 500ms 起步，而 `before_agent_start` **每轮**都要读一次。
+ * 缓存之后这半秒是 0（缓存命中只剩三次 stat）。
+ *
+ * 什么时候失效：
+ *   - 三个文件（records / vectors / meta）的 ino+size+mtime 任何一个变了 →
+ *     跨进程写入（另一个会话、CLI）靠这个发现；
+ *   - 本进程写完显式 `invalidateStoreCache()` → mtime 在有些文件系统上粒度不够，
+ *     而且重写后 size 可能一模一样（一进一出），不能只靠 stat。
+ *
+ * 附带好处：BM25 索引是按 store 对象缓存（search.ts 的 WeakMap），
+ * 返回同一个对象连中文分词都省了。
+ *
+ * 注意：缓存里的是**活对象**，读路径不许改它（要改请先 loadStore() 拿一份新的）。
+ */
+interface StoreCacheEntry {
+	signature: string;
+	store: LoadedStore;
+	loadMs: number;
+}
+
+const storeCache = new Map<string, StoreCacheEntry>();
+let cacheHits = 0;
+let cacheMisses = 0;
+let lastLoadMs = 0;
+
+/** 三个文件的签名；记录文件不存在就是 "none"。 */
+function storeSignature(dir: string): string {
+	const p = memoryPaths(dir);
+	const part = (file: string): string => {
+		try {
+			const info = statSync(file);
+			return `${info.ino}:${info.size}:${info.mtimeMs}`;
+		} catch {
+			return "-";
+		}
+	};
+	return `${part(p.records)}|${part(p.vectors)}|${part(p.meta)}`;
+}
+
+/** 读全库（带缓存）。缓存命中时是同一个对象 —— 别改它。 */
+export function loadStoreCached(dir = MEMORY_DIR): LoadedStore {
+	const signature = storeSignature(dir);
+	const hit = storeCache.get(dir);
+	if (hit && hit.signature === signature) {
+		cacheHits += 1;
+		return hit.store;
+	}
+	cacheMisses += 1;
+	const started = Date.now();
+	const store = loadStore(dir);
+	lastLoadMs = Date.now() - started;
+	storeCache.set(dir, { signature, store, loadMs: lastLoadMs });
+	return store;
+}
+
+/** 写完（或归档重写）之后叫一声，下一次读会重新从盘上拿。 */
+export function invalidateStoreCache(dir = MEMORY_DIR): void {
+	storeCache.delete(dir);
+}
+
+export function storeCacheInfo(): { hits: number; misses: number; lastLoadMs: number } {
+	return { hits: cacheHits, misses: cacheMisses, lastLoadMs };
+}
+
+/** 测试用：清掉缓存和计数。 */
+export function resetStoreCache(): void {
+	storeCache.clear();
+	cacheHits = 0;
+	cacheMisses = 0;
+	lastLoadMs = 0;
+}
+
 export interface AppendOptions {
 	/** 被这条新记录取代的旧记录 id（写在记录行之后，作为 op 行） */
 	supersedes?: string[];
@@ -208,6 +288,7 @@ export function appendRecord(
 				appendFileSync(p.records, `${JSON.stringify(record)}\n`, { mode: 0o600 });
 				writeFileSync(p.vectors, Buffer.from(vector.buffer.slice(0)), { mode: 0o600 });
 				writeFileSync(p.meta, JSON.stringify({ dim, count: 1 }), { mode: 0o600 });
+				invalidateStoreCache(targetDir);
 				return { ok: true, record };
 			}
 
@@ -220,6 +301,8 @@ export function appendRecord(
 			}
 			appendFileSync(p.vectors, Buffer.from(vector.buffer.slice(0)), { mode: 0o600 });
 			writeAtomicSync(p.meta, JSON.stringify({ dim, count: existing.records.length + 1 }));
+			// 刚写完：缓存必须作废（size 一进一出可能没变，不能等 stat 发现）
+			invalidateStoreCache(targetDir);
 			return { ok: true, record, ...(supersedes.length > 0 ? { superseded: supersedes } : {}) };
 		}, targetDir) ?? { ok: false, reason: "locked" }
 	);

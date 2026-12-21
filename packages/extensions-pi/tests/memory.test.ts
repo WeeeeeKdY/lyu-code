@@ -6,7 +6,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureFromMessages, distill, makeNote } from "../src/memory/capture.ts";
@@ -15,7 +15,15 @@ import { explainEmbedderError } from "../src/memory/embed.ts";
 import { MAX_BLOCK_CHARS, formatMemoryBlock, formatHitsForHuman, formatHitsForTool } from "../src/memory/format.ts";
 import { keywordSearch, lexicalOverlap, searchMemory, tokens } from "../src/memory/search.ts";
 import { bm25Scores, buildBm25Index, idf, tokenize } from "../src/memory/bm25.ts";
-import { appendRecord, contentHash, loadStore, projectKey } from "../src/memory/store.ts";
+import {
+	appendRecord,
+	contentHash,
+	loadStore,
+	loadStoreCached,
+	projectKey,
+	resetStoreCache,
+	storeCacheInfo,
+} from "../src/memory/store.ts";
 import { findSuperseded } from "../src/memory/supersede.ts";import { clampText, oneLine, MAX_TEXT } from "../src/memory/types.ts";
 import { loadUsage, touchUsage } from "../src/memory/usage.ts";
 
@@ -907,6 +915,203 @@ check("自动归档：7 天内不重复跑", () => {
 		assert.equal(first!.archived, 1);
 		assert.equal(maybeArchive(dir, { now: now + DAY }), null, "隔天不该再跑");
 		assert.ok(maybeArchive(dir, { now: now + 8 * DAY }), "满 7 天后再跑");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------- 读盘缓存（阶段 0）
+
+check("读盘缓存：同样的盘内容返回同一个 store 对象（BM25 索引跟着复用）", () => {
+	const dir = tempDir();
+	try {
+		resetStoreCache();
+		appendRecord(makeNote("缓存命中测试", { cwd: "/tmp/p" })!, vec(1, 0, 0, 0), dir);
+		const first = loadStoreCached(dir);
+		const second = loadStoreCached(dir);
+		assert.equal(first, second, "命中缓存必须是同一个对象（WeakMap 索引才复用得上）");
+		const info = storeCacheInfo();
+		assert.equal(info.misses, 1);
+		assert.equal(info.hits, 1);
+	} finally {
+		resetStoreCache();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+check("读盘缓存：本进程写完立即失效（不等 stat 发现）", () => {
+	const dir = tempDir();
+	try {
+		resetStoreCache();
+		appendRecord(makeNote("第一条", { cwd: "/tmp/p" })!, vec(1, 0, 0, 0), dir);
+		const before = loadStoreCached(dir);
+		appendRecord(makeNote("第二条", { cwd: "/tmp/p" })!, vec(0, 1, 0, 0), dir);
+		const after = loadStoreCached(dir);
+		assert.notEqual(after, before, "写完之后必须重新读盘");
+		assert.equal(after.records.length, 2);
+	} finally {
+		resetStoreCache();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+check("读盘缓存：别的进程往 records.jsonl 追加 → 签名变了自动重读", () => {
+	const dir = tempDir();
+	try {
+		resetStoreCache();
+		appendRecord(makeNote("本条是本进程写的", { cwd: "/tmp/p" })!, vec(1, 0, 0, 0), dir);
+		const before = loadStoreCached(dir);
+		assert.equal(before.records.length, 1);
+		// 模拟另一个会话 / CLI：直接往 jsonl 追加，不经过本进程的 API（缓存不知情）
+		const other = makeNote("本条是别处写的", { cwd: "/tmp/p" })!;
+		appendFileSync(join(dir, "records.jsonl"), `${JSON.stringify(other)}\n`);
+		const after = loadStoreCached(dir);
+		assert.notEqual(after, before, "文件签名变了就该重新读");
+		assert.equal(after.records.length, 2);
+	} finally {
+		resetStoreCache();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+check("读盘缓存：不同目录互不干扰", () => {
+	const dirA = tempDir();
+	const dirB = tempDir();
+	try {
+		resetStoreCache();
+		appendRecord(makeNote("A 目录的记录", { cwd: "/tmp/a" })!, vec(1, 0, 0, 0), dirA);
+		appendRecord(makeNote("B 目录第一条", { cwd: "/tmp/b" })!, vec(1, 0, 0, 0), dirB);
+		appendRecord(makeNote("B 目录第二条", { cwd: "/tmp/b" })!, vec(0, 1, 0, 0), dirB);
+		assert.equal(loadStoreCached(dirA).records.length, 1);
+		assert.equal(loadStoreCached(dirB).records.length, 2);
+		assert.equal(loadStoreCached(dirA).records.length, 1, "再读 A 还是 1 条");
+	} finally {
+		resetStoreCache();
+		rmSync(dirA, { recursive: true, force: true });
+		rmSync(dirB, { recursive: true, force: true });
+	}
+});
+
+check("读盘缓存：空目录也能缓存（不炸，不算错）", () => {
+	const dir = tempDir();
+	try {
+		resetStoreCache();
+		const store = loadStoreCached(dir);
+		assert.equal(store.records.length, 0);
+		assert.equal(loadStoreCached(dir), store, "空库同样命中缓存");
+	} finally {
+		resetStoreCache();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------- 活跃集上限（阶段 1）
+
+/**
+ * 造 n 条「踩在 cap 区间里」的记录：都超过 minAgeDays(30) 可以被 cap 砍，
+ * 但都还在 staleDays(60) 之内 —— 不然它们会先被时间规则归档，测不到 cap。
+ */
+function seedOldRecords(dir: string, n: number, now: number): string[] {
+	const ids: string[] = [];
+	for (let i = 0; i < n; i += 1) {
+		const record = makeNote(`第 ${i} 条结论`, { cwd: "/tmp/p", now: now - 40 * DAY })!;
+		appendRecord(record, vec(1, 0, 0, 0), dir);
+		ids.push(record.id);
+	}
+	// 冷度递减：第 i 条最后被命中的时间是 31+i 天前
+	ids.forEach((id, i) => touchUsage([id], now - (31 + i) * DAY, dir));
+	return ids;
+}
+
+check("活跃集上限：超 maxActive 就按冷度砍最冷的，最近命中的留下", () => {
+	const dir = tempDir();
+	try {
+		const now = Date.now();
+		const ids = seedOldRecords(dir, 5, now);
+		// 最后一条昨天还被命中过 → 它最热，不该被砍（只看 createdAt 就会砍错）
+		touchUsage([ids[4]], now - DAY, dir);
+
+		const result = archiveStore(dir, { now, maxActive: 3 });
+		assert.equal(result.archived, 2, `归档 ${result.archived} 条`);
+		assert.equal(result.capped, 2, "两条都是超上限砍的");
+		assert.equal(result.stale, 0, "时间规则一条都没命中");
+		assert.equal(result.kept, 3);
+
+		const kept = loadStore(dir).records.map((r) => r.id);
+		assert.equal(kept.length, 3);
+		assert.ok(kept.includes(ids[4]), "最近命中的必须留下");
+		assert.ok(kept.includes(ids[0]), "较热的留下");
+		assert.ok(!kept.includes(ids[3]), "最冷的（34 天没被命中）该被砍");
+		assert.ok(!kept.includes(ids[2]), "次冷的也该被砍");
+
+		// 归档文件里写的原因要对得上
+		const archived = readFileSync(result.archivePath, "utf-8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+		assert.equal(archived.length, 2);
+		assert.ok(archived.every((a) => a.archiveReason === "cap"));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+check("活跃集上限：太新的不砍（cut 不动就保持超上限）", () => {
+	const dir = tempDir();
+	try {
+		const now = Date.now();
+		for (let i = 0; i < 3; i += 1) {
+			appendRecord(makeNote(`刚记下的第 ${i} 条`, { cwd: "/tmp/p", now })!, vec(1, 0, 0, 0), dir);
+		}
+		const result = archiveStore(dir, { now, maxActive: 1 });
+		assert.equal(result.archived, 0, "刚记下来的还在 minAgeDays 保护期里");
+		assert.equal(result.capped, 0);
+		assert.equal(result.kept, 3, "宁可超上限，也不砍刚写的");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+check("活跃集上限：dryRun 只报数不落盘", () => {
+	const dir = tempDir();
+	try {
+		const now = Date.now();
+		seedOldRecords(dir, 4, now);
+		const result = archiveStore(dir, { now, maxActive: 2, dryRun: true });
+		assert.equal(result.capped, 2);
+		assert.equal(result.changed, false);
+		assert.equal(loadStore(dir).records.length, 4, "dryRun 不许动文件");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+check("活跃集上限：归档之后读盘缓存不会拿到旧数据", () => {
+	const dir = tempDir();
+	try {
+		resetStoreCache();
+		const now = Date.now();
+		seedOldRecords(dir, 5, now);
+		assert.equal(loadStoreCached(dir).records.length, 5, "先读一次把缓存热起来");
+
+		const result = archiveStore(dir, { now, maxActive: 3 });
+		assert.equal(result.kept, 3);
+		assert.equal(loadStoreCached(dir).records.length, 3, "归档重写后缓存必须失效");
+	} finally {
+		resetStoreCache();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+check("活跃集上限：maxActive=0 表示不限", () => {
+	const dir = tempDir();
+	try {
+		const now = Date.now();
+		seedOldRecords(dir, 4, now);
+		const result = archiveStore(dir, { now, maxActive: 0 });
+		assert.equal(result.capped, 0);
+		assert.equal(result.archived, 0, "maxActive=0 就是只看时间规则");
+		assert.equal(result.kept, 4);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

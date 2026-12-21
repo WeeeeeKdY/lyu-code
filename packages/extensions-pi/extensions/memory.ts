@@ -18,7 +18,7 @@ import { describeEmbedderProblem, embed, embedMany, isEmbedderReady, readyWithin
 import { formatHitsForHuman, formatHitsForTool, formatMemoryBlock, BRIEF_LIMIT, BRIEF_MAX_BLOCK_CHARS, BRIEF_MAX_ITEM_CHARS } from "../src/memory/format.ts";
 import { keywordSearch, searchMemory, filterByIdentifiers, type Hit } from "../src/memory/search.ts";
 import { findSuperseded, supersedeThreshold } from "../src/memory/supersede.ts";
-import { appendRecord, loadStore, projectKey } from "../src/memory/store.ts";
+import { appendRecord, loadStoreCached, storeCacheInfo, projectKey } from "../src/memory/store.ts";
 import type { MemoryRecord } from "../src/memory/types.ts";
 import { touchUsage } from "../src/memory/usage.ts";
 
@@ -98,7 +98,9 @@ async function persist(
 			skippedWrites++;
 			return { ok: false, superseded: 0 };
 		}
-		const store = loadStore();
+		// 这里只是挑接管候选（真正的去重/写入在 appendRecord 里，那边是锁内全量重读）——
+		// 用缓存够用，不然每轮 persist 又把整个 jsonl 读一遍，缓存就白做了。
+		const store = loadStoreCached();
 		// 显式指定的优先（模型刚用 recall 看到过 id，它比余弦更清楚哪条该被推翻）
 		// recall 里显示的是 8 位短 id，模型抄回来的也是短的 —— 必须支持前缀匹配，
 		// 否则显式取代会静默全部失效（实测踩过）。
@@ -199,7 +201,8 @@ export default function memoryExtension(pi: any) {
 					const archived = maybeArchive();
 					if (archived?.changed) {
 						console.error(
-							`[memory] 冷热归档：${archived.archived} 条 → archive.jsonl（superseded ${archived.superseded} / stale ${archived.stale}）`,
+							`[memory] 冷热归档：${archived.archived} 条 → archive.jsonl（superseded ${archived.superseded} / stale ${archived.stale}` +
+								`${archived.capped > 0 ? ` / 超上限 ${archived.capped}` : ""}），活跃剩 ${archived.kept} 条`,
 						);
 					}
 				} catch (err) {
@@ -256,7 +259,7 @@ export default function memoryExtension(pi: any) {
 				warnIfBroken(ctx);
 				return;
 			}
-			const store = loadStore();
+			const store = loadStoreCached();
 			if (store.records.length === 0) return;
 
 			const queryVector = await embed(prompt.slice(0, 2000));
@@ -393,7 +396,7 @@ export default function memoryExtension(pi: any) {
 						isError: true,
 					};
 				}
-				const store = loadStore();
+				const store = loadStoreCached();
 				if (store.records.length === 0) {
 					return { content: [{ type: "text", text: "记忆库是空的，没有可回忆的东西。" }] };
 				}
@@ -478,10 +481,11 @@ export default function memoryExtension(pi: any) {
 				const input = String(args ?? "").trim();
 				const [verb, ...rest] = input.split(/\s+/);
 				const tail = rest.join(" ").trim();
-				const store = loadStore();
+				const store = loadStoreCached();
 
 				if (!verb || verb === "stats") {
 					const ready = isEmbedderReady();
+					const cache = storeCacheInfo();
 					const problem = describeEmbedderProblem();
 					const embedderLine = ready
 						? "就绪"
@@ -497,6 +501,7 @@ export default function memoryExtension(pi: any) {
 						}`,
 						`嵌入器：${embedderLine}`,
 						`冷热归档：${ARCHIVE_ENABLED ? "开（7 天一次）" : "关（/memory archive 仍可手动跑）"}`,
+						`读盘缓存：命中 ${cache.hits} / 未命中 ${cache.misses}（上次读盘 ${cache.lastLoadMs}ms）`,
 					];
 					if (skippedWrites > 0) {
 						lines.push(`本次会话有 ${skippedWrites} 条没存下来（嵌入失败）`);
@@ -559,7 +564,9 @@ export default function memoryExtension(pi: any) {
 					emit(
 						[
 							`${dryRun ? "（dry run，未落盘）" : "已归档"}：${result.archived} 条 → ${result.archivePath}`,
-							`其中 superseded ${result.superseded} 条 / 长期未命中 ${result.stale} 条`,
+							`其中 superseded ${result.superseded} 条 / 长期未命中 ${result.stale} 条${
+								result.capped > 0 ? ` / 超上限 ${result.capped} 条` : ""
+							}`,
 							`活跃保留 ${result.kept} 条，向量 ${(result.bytesBefore / 1024).toFixed(0)}KB → ${(result.bytesAfter / 1024).toFixed(0)}KB`,
 						].join("\n"),
 					);
