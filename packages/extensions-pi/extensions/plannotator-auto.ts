@@ -30,6 +30,7 @@ import { agentDir, loadPlannotatorConfig, type PlannotatorConfig } from "../src/
 import type { AgentEndEventLike, AgentMessageLike, CtxLike, InputEventLike, PiAutoApi } from "../src/pi-types.ts";
 import { annotateAndWait, plannotatorBin } from "../src/plannotator.ts";
 import { enableT3BrowserForPlannotator } from "../src/t3-browser.ts";
+import { enablePaseoBrowserForPlannotator } from "../src/paseo-browser.ts";
 import { isTriggerInput, looksLikePlan } from "../src/triggers.ts";
 
 /** Where reviewed drafts are kept (one file per review, pruned by count). */
@@ -189,6 +190,9 @@ export default function plannotatorAutoExtension(pi: PiAutoApi): void {
 			// 必须在这里设：plannotator 开页时读的是进程 env，而它的任何入口
 			// （我们的 auto、官方的 /plannotator-*、plannotator 工具）都读这个变量。
 			enableT3BrowserForPlannotator();
+			// Lux-desktop（paseo）里对应的那条：审查页开进桌面的内置浏览器。
+			// paseo 的 MCP 地址/凭据不在环境变量里，得从 pi 注册的 MCP 服务器里取。
+			enablePaseoBrowserForPlannotator(pi.getMcpServers?.());
 			state.armed = false;
 			state.pending = false;
 			state.justDelivered = false;

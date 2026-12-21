@@ -98,6 +98,16 @@ export interface InputEventLike {
 	source?: "interactive" | "rpc" | "extension";
 }
 
+/** pi 注册的 MCP 服务器（只需 url/headers，用来找 paseo 的 agent MCP）。 */
+export interface McpServerLike {
+	name?: string;
+	config?: {
+		url?: string;
+		headers?: Record<string, string>;
+		[key: string]: unknown;
+	};
+}
+
 export interface PiAutoApi {
 	on(
 		event: "agent_end",
@@ -109,4 +119,6 @@ export interface PiAutoApi {
 	/** Always starts a turn. */
 	sendUserMessage?(content: string, options?: { deliverAs?: "steer" | "followUp" }): void;
 	getFlag?(name: string): boolean | string | undefined;
+	/** pi 注册的 MCP 服务器（paseo daemon 注入的那条在里面，带 url + 凭据头）。 */
+	getMcpServers?(): readonly McpServerLike[];
 }
