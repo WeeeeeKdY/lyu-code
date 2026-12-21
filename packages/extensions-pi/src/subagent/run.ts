@@ -52,14 +52,45 @@ export function depth(): number {
 export function buildArgs(options: SubagentOptions): string[] {
 	const args = ["--print", "--no-session", "--no-extensions"];
 	if (options.noTools) args.push("--no-tools");
-	if (options.model) args.push("--model", options.model);
+	const model = options.model ?? envDefaultModel();
+	if (model) args.push("--model", model);
 	for (const extension of options.extensions ?? []) args.push("--extension", extension);
 	args.push(options.prompt);
 	return args;
 }
 
-export function piBinary(): string {
-	return process.env.PI_SUBAGENT_BIN ?? "pi";
+/** workflow 节点可以给它的子代理定一个默认模型：`WORKFLOW_SUBAGENT_MODEL`。 */
+export function envDefaultModel(
+	env: Record<string, string | undefined> = process.env,
+): string | undefined {
+	const value = env.WORKFLOW_SUBAGENT_MODEL?.trim();
+	return value ? value : undefined;
+}
+
+/**
+ * 子代理用哪个二进制。
+ *
+ * 以前就是 `PI_SUBAGENT_BIN ?? "pi"` —— 在 lyu / lyu 会话里那就是去启动**上游 pi**：
+ * 不是同一个引擎，不读同一个 agent dir，模型、扩展、配置全不对，而且还可能根本没装。
+ * 现在：先看显式覆盖，再看 workflow 节点透传的命令名，最后按「当前跑的是哪个 CLI」推。
+ */
+export function piBinary(env: Record<string, string | undefined> = process.env): string {
+	const explicit = env.PI_SUBAGENT_BIN?.trim();
+	if (explicit) return explicit;
+	const fromWorkflow = env.WORKFLOW_AGENT_COMMAND?.trim();
+	if (fromWorkflow) return fromWorkflow;
+	return brandFromRuntime(env, process.argv[1] ?? "");
+}
+
+/** 从环境与入口脚本里认品牌：`~/.lyu/agent` / `.../bin/lyu.js` → lyu；认不出来就是 pi。 */
+export function brandFromRuntime(
+	env: Record<string, string | undefined> = process.env,
+	argv1: string = process.argv[1] ?? "",
+): string {
+	const haystack = `${argv1} ${env.PI_CODING_AGENT_DIR ?? ""}`.toLowerCase();
+	if (/\blyu\b/.test(haystack)) return "lyu";
+	if (/\blyu\b/.test(haystack)) return "lyu";
+	return "pi";
 }
 
 /**

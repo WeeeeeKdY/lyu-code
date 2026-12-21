@@ -79,6 +79,9 @@ interface WorkflowNode {
     // agent
     systemPrompt?: string;
     model?: string;
+    fallbackModels?: string[];   // 兑底模型链：主模型挂了（退出码非 0 / 超时）就按顺序换下一个
+    subagentModel?: string;      // 本节点派出去的子代理默认用哪个模型
+    allowSubagent?: boolean;     // 给本节点挂 spawn_subagent（默认不给）
     tools?: string[];            // 白名单模式：只允许这些工具
     disabledTools?: string[];    // 黑名单模式：禁用这些工具
     customTools?: CustomTool[];  // 通过 extension 注册的自定义工具
@@ -486,6 +489,17 @@ function clearProgress(wfId: string) {
   progressLines.delete(wfId);
 }
 
+/** 往节点进度里加一行并推给页面（guard 走 HTTP 上报，服务端自己也用这个记事件）。 */
+function pushProgressLine(wfId: string, nodeId: string, nodeLabel: string, line: string) {
+  let perRun = progressLines.get(wfId);
+  if (!perRun) { perRun = new Map(); progressLines.set(wfId, perRun); }
+  const lines = perRun.get(nodeId) ?? [];
+  lines.push(`${new Date().toLocaleTimeString("zh-CN", { hour12: false })} ${line}`);
+  if (lines.length > MAX_PROGRESS_LINES) lines.splice(0, lines.length - MAX_PROGRESS_LINES);
+  perRun.set(nodeId, lines);
+  broadcast("run:nodeOutput", { workflowId: wfId, nodeId, nodeLabel, tail: lines.join("\n") });
+}
+
 async function handleProgress(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
   const wfId = url.searchParams.get("wf") ?? "";
   const token = url.searchParams.get("token") ?? "";
@@ -509,19 +523,7 @@ async function handleProgress(req: http.IncomingMessage, res: http.ServerRespons
     return;
   }
 
-  let perRun = progressLines.get(wfId);
-  if (!perRun) { perRun = new Map(); progressLines.set(wfId, perRun); }
-  const lines = perRun.get(nodeId) ?? [];
-  lines.push(`${new Date().toLocaleTimeString("zh-CN", { hour12: false })} ${line}`);
-  if (lines.length > MAX_PROGRESS_LINES) lines.splice(0, lines.length - MAX_PROGRESS_LINES);
-  perRun.set(nodeId, lines);
-
-  broadcast("run:nodeOutput", {
-    workflowId: wfId,
-    nodeId,
-    nodeLabel: url.searchParams.get("label") ?? nodeId,
-    tail: lines.join("\n"),
-  });
+  pushProgressLine(wfId, nodeId, url.searchParams.get("label") ?? nodeId, line);
   res.writeHead(204).end();
 }
 
@@ -1338,6 +1340,46 @@ function findGuardExtPath(): string {
   return candidate;
 }
 
+let subagentExtPath: string | null = null;
+
+/**
+ * 找到 subagent 扩展（节点开了 `allowSubagent` 才用到）。
+ *
+ * 节点默认 `--no-extensions`，想让节点里的 agent 能派子代理，就得像 guard 一样
+ * 把扩展路径显式挂上去。路径按「本文件在哪」推，仓库里跑 / 全局安装都找得到。
+ */
+function findSubagentExtPath(): string {
+  if (subagentExtPath) return subagentExtPath;
+  const distDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    process.env.WORKFLOW_SUBAGENT_EXT,
+    // 同仓库：packages/extensions/workflow/{src,dist} → packages/extensions-pi/extensions/
+    path.resolve(distDir, "..", "..", "..", "extensions-pi", "extensions", "subagent.ts"),
+    path.join(os.homedir(), ".lyu", "agent", "extensions", "subagent.ts"),
+    path.join(os.homedir(), ".pi", "agent", "extensions", "subagent.ts"),
+  ].filter((value): value is string => Boolean(value));
+  const candidate = candidates.find(file => fs.existsSync(file));
+  if (!candidate) {
+    throw new Error("节点开了 allowSubagent，但找不到 subagent 扩展；用 WORKFLOW_SUBAGENT_EXT 指定路径");
+  }
+  subagentExtPath = candidate;
+  return candidate;
+}
+
+/**
+ * 节点要试的模型链：主模型 + 兜底链（去空、去重）。
+ *
+ * 为什么要兜底：一个节点可能跑十几分钟，最后因为「模型限流 / 余额不足」整条流白跑，
+ * 代价很大。有兜底链就能自己换一个重跑，不用人守着重新点一次。
+ */
+function resolveModelChain(node: WorkflowNode): string[] {
+  const raw = [node.config.model, ...(node.config.fallbackModels ?? [])];
+  const cleaned = raw
+    .map(value => (typeof value === "string" ? value.trim() : ""))
+    .filter(Boolean);
+  return [...new Set(cleaned)];
+}
+
 /**
  * 节点额外的 pi 扩展。
  *
@@ -1356,7 +1398,10 @@ function resolveNodeExtensions(node: WorkflowNode, extra: string[] = []): string
     .split(",")
     .map(entry => entry.trim())
     .filter(Boolean);
-  const requested = [...(node.config.extensions ?? []), ...extra, ...fromEnv];
+  // 开了 allowSubagent 就把 subagent 扩展挂上 —— 节点是 --no-extensions 起的，
+  // 不显式挂上就根本看不到 spawn_subagent 这个工具。
+  const subagent = node.config.allowSubagent ? [findSubagentExtPath()] : [];
+  const requested = [...(node.config.extensions ?? []), ...extra, ...fromEnv, ...subagent];
   const resolved: string[] = [];
   for (const raw of requested) {
     const expanded = raw.startsWith("~") ? path.join(os.homedir(), raw.slice(1)) : raw;
@@ -1405,7 +1450,7 @@ function readMcpServers(file: string): Record<string, unknown> | null {
  *
  * 以前默认写死 `~/.pi/agent/mcp.json` —— 这台机器上根本没这个文件：
  *   - pi 走 pi-mcp-adapter，它的全局配置叫 `mcp-adapter.json`；
- *   - lux / lyu 引擎读 `<agentDir>/mcp.json`；
+ *   - lyu / lyu 引擎读 `<agentDir>/mcp.json`；
  *   - 还有通用约定 `~/.config/mcp/mcp.json`、`~/.agents/mcp.json`。
  * 写死一个不存在的路径，用户配好的 MCP（notion 之类）在节点里一律「找不到」。
  * 所以按 pi-mcp-adapter 自己的优先级挨个试，谁存在用谁。
@@ -1415,7 +1460,7 @@ function mcpConfigCandidates(): string[] {
   const dirs = [
     agentDirPath(),
     path.join(home, ".pi", "agent"),
-    path.join(home, ".lux", "agent"),
+    path.join(home, ".lyu", "agent"),
     path.join(home, ".lyu", "agent"),
   ];
   const candidates = [
@@ -1537,12 +1582,8 @@ async function executeAgentNode(
 
   const cmdName = process.env.LYU_WORKFLOW_AGENT_COMMAND || "lyu";
   // 每个节点是独立的临时会话；仅加载本包的工具守卫。
+  // 模型不在这里写死：下面按模型链逐个候选试（见 spawnAttempt）。
   const args: string[] = ["--print", "--no-session", "--no-extensions"];
-
-  // 指定 model（如果节点配了）
-  if (node.config.model) {
-    args.push("--model", node.config.model);
-  }
 
   // 加载 guard 扩展（实现 per-agent 工具隔离）
   args.push("--extension", findGuardExtPath());
@@ -1561,9 +1602,6 @@ async function executeAgentNode(
     args.push("--mcp-config", customTools.mcpConfig);
     process.stderr.write(`[workflow] ${node.label} mcp-config ${customTools.mcpConfig}\n`);
   }
-
-  // 添加 prompt
-  args.push(prompt);
 
   // 构造环境变量（传递工具限制给 guard 扩展）
   const envExtra: Record<string, string> = {};
@@ -1590,10 +1628,17 @@ async function executeAgentNode(
     if (runCtx.iteration !== undefined) envExtra.WORKFLOW_ITERATION = String(runCtx.iteration);
   }
 
-  return new Promise<string>((resolve, reject) => {
+  // 节点派出的子代理（allowSubagent）默认用什么模型；顺便把「本次节点跑的是哪个命令」
+  // 传下去 —— 子代理按 PI_SUBAGENT_BIN → WORKFLOW_AGENT_COMMAND → 品牌推断挑二进制，
+  // 不传的话在 lyu / lyu 会话里子代理会去启动上游 pi（另一个引擎、另一份配置）。
+  if (node.config.subagentModel) envExtra.WORKFLOW_SUBAGENT_MODEL = node.config.subagentModel;
+  envExtra.WORKFLOW_AGENT_COMMAND = cmdName;
+
+  const spawnAttempt = (model: string | undefined): Promise<string> => new Promise<string>((resolve, reject) => {
+    const fullArgs = [...args, ...(model ? ["--model", model] : []), prompt];
     // 必须用 spawn + stdin=ignore：execFile 会给子进程一条永不关闭的 stdin 管道，
     // pi --print 在管道上等 EOF，于是永远不退出（假 agent 的 shell 脚本不读 stdin，掩盖了这个 bug）。
-    const child = spawn(cmdName, args, {
+    const child = spawn(cmdName, fullArgs, {
       stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, ...envExtra },
     });
@@ -1651,6 +1696,27 @@ async function executeAgentNode(
       else finish(() => reject(new Error(`Agent ${node.label} 执行失败 (exit ${code}): ${(stderr || stdout).trim().slice(0, 1500)}`)));
     });
   });
+
+  // 模型链：主模型挂了（退出码非 0 / 起不来 / 超时）就换兜底的下一个再试一次。
+  // 没配 model 时就是一次「用引擎默认模型」的尝试，行为和以前一样。
+  const chain = resolveModelChain(node);
+  const attempts: Array<string | undefined> = chain.length > 0 ? chain : [undefined];
+  let lastError: Error | undefined;
+  for (let index = 0; index < attempts.length; index++) {
+    const model = attempts[index];
+    try {
+      return await spawnAttempt(model);
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      const next = attempts[index + 1];
+      // 被中止（用户喊停）就别再换模型重试了
+      if (!next || signal?.aborted) break;
+      const note = `模型 ${model ?? "default"} 失败，改用 ${next} 重试：${lastError.message.slice(0, 200)}`;
+      process.stderr.write(`[workflow] ${node.label} ${note}\n`);
+      if (runCtx) pushProgressLine(runCtx.workflowId, node.id, node.label, note);
+    }
+  }
+  throw lastError ?? new Error(`Agent ${node.label} 执行失败`);
 }
 
 /** 根据节点工具配置，构造工具约束提示 */

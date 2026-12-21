@@ -242,6 +242,15 @@
           <select id="cfgModel" onchange="updateSelectedNode()">
             <option value="">default</option>
           </select>
+          <!-- 兜底模型链：主模型失败（退出码非 0 / 起不来 / 超时）就按顺序换下一个重试。 -->
+          <label>Fallback Models（每行一个）</label>
+          <textarea id="cfgFallbackModels" oninput="updateSelectedNode()" placeholder="claude-sonnet-4-5&#10;deepseek-v3"></textarea>
+          <label>Subagent Model（可空）</label>
+          <input type="text" id="cfgSubagentModel" oninput="updateSelectedNode()" placeholder="留空沿用默认" />
+          <label style="display:flex;align-items:center;gap:6px;margin-top:8px;text-transform:none">
+            <input type="checkbox" id="cfgAllowSubagent" onchange="updateSelectedNode()" style="width:auto" />
+            允许本节点派子代理（spawn_subagent）
+          </label>
           <label>System Prompt</label>
           <textarea id="cfgPrompt" oninput="updateSelectedNode()" placeholder="You are a helpful agent..."></textarea>
           <label>Max Loops</label>
@@ -543,6 +552,10 @@
 
       if (n.type === 'agent') {
         n.config.model = document.getElementById('cfgModel').value;
+        n.config.fallbackModels = document.getElementById('cfgFallbackModels').value
+          .split('\n').map(line => line.trim()).filter(Boolean);
+        n.config.subagentModel = document.getElementById('cfgSubagentModel').value.trim() || undefined;
+        n.config.allowSubagent = document.getElementById('cfgAllowSubagent').checked;
         n.config.systemPrompt = document.getElementById('cfgPrompt').value;
         n.config.maxLoops = parseInt(document.getElementById('cfgMaxLoops').value) || 1;
         n.config.extensions = document.getElementById('cfgExtensions').value
@@ -765,6 +778,9 @@
 
       if (n.type === 'agent') {
         document.getElementById('cfgModel').value = n.config.model || '';
+        document.getElementById('cfgFallbackModels').value = (n.config.fallbackModels || []).join('\n');
+        document.getElementById('cfgSubagentModel').value = n.config.subagentModel || '';
+        document.getElementById('cfgAllowSubagent').checked = !!n.config.allowSubagent;
         document.getElementById('cfgPrompt').value = n.config.systemPrompt || '';
         document.getElementById('cfgMaxLoops').value = n.config.maxLoops || 1;
         document.getElementById('cfgExtensions').value = (n.config.extensions || []).join('\n');
