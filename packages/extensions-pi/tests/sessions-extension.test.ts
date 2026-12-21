@@ -26,7 +26,7 @@ function check(name: string, fn: () => void): void {
 }
 
 const ENV_KEY = "LYU_CODING_AGENT_DIR";
-const agentRoot = mkdtempSync(join(tmpdir(), "lux-sessions-ext-"));
+const agentRoot = mkdtempSync(join(tmpdir(), "lyu-sessions-ext-"));
 const projA = "/tmp/proj-a";
 const projB = "/tmp/proj-b";
 const sidA = "01a27aaa-1111-2222-3333-444455556666";
@@ -171,6 +171,31 @@ try {
 	const injectedAgain = await hooks.get("before_agent_start")({}, { ...selfCtx, sessionManager: { getSessionId: () => sidC } });
 	check("同一封信不会重复注入（已挪到 delivered）", () => {
 		assert.equal(injectedAgain, undefined);
+	});
+
+	// ---- system prompt：告诉模型会话原文在哪（压缩掉的细节能查回来） ----
+
+	const hintEvent: any = { systemPromptOptions: { appendSystemPrompt: "BASE" } };
+	await hooks.get("before_agent_start")(hintEvent, {
+		...selfCtx,
+		sessionManager: { getSessionId: () => sidA, getSessionFile: () => fileA },
+	});
+	check("before_agent_start：把会话文件路径 + rg/jq 提示追到 appendSystemPrompt", () => {
+		const prompt = String(hintEvent.systemPromptOptions.appendSystemPrompt);
+		assert.ok(prompt.startsWith("BASE"), "原有的 appendSystemPrompt 要留着");
+		assert.ok(prompt.includes(fileA), `要带上会话文件路径：${prompt}`);
+		assert.match(prompt, /rg/, "要告诉它用 rg/jq 查");
+		assert.match(prompt, /compaction/, "要说清那是被压缩掉的细节");
+	});
+
+	const noFileEvent: any = { systemPromptOptions: { appendSystemPrompt: "BASE" } };
+	await hooks.get("before_agent_start")(noFileEvent, {
+		...selfCtx,
+		// --no-session 的进程没会话文件：不许瞎编一个路径
+		sessionManager: { getSessionId: () => sidA, getSessionFile: () => undefined },
+	});
+	check("没有会话文件（--no-session）时不加这条提示", () => {
+		assert.equal(noFileEvent.systemPromptOptions.appendSystemPrompt, "BASE");
 	});
 
 	const selfMail = await tools.get("send_session_message").execute("m2", { session_id: sidA, message: "自言自语" }, selfCtx);
