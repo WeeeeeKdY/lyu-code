@@ -9,6 +9,7 @@
 
 import assert from "node:assert/strict";
 import { judgeCommand, judgeFilePath, judgeWriteScope, splitSegments } from "../src/guard/rules.ts";
+import { createRepeatTracker, normalizeRepeatLimit } from "../src/guard/repeat.ts";
 
 let failures = 0;
 function check(name: string, fn: () => void): void {
@@ -176,8 +177,50 @@ check("写作用域：取不到 cwd 时不管（不误伤）", () => {
 	assert.equal(judgeWriteScope("/anywhere/a.ts", "", []).level, "allow");
 });
 
+// ------------------------------------------------------------ 重复调用检测
+
+check("重复调用：默认关（limit 0 永不拦）", () => {
+	const t = createRepeatTracker(0);
+	for (let i = 0; i < 50; i++) assert.equal(t.observe("bash", { command: "ls" }).blocked, false);
+	assert.equal(createRepeatTracker(NaN).limit, 0);
+	assert.equal(createRepeatTracker(-3).limit, 0);
+	assert.equal(normalizeRepeatLimit("10"), 10);
+});
+
+check("重复调用：同一调用到阈值才拦一次，然后清零", () => {
+	const t = createRepeatTracker(10);
+	for (let i = 1; i <= 9; i++) assert.equal(t.observe("bash", { command: "npm test" }).blocked, false, `第 ${i} 次不该拦`);
+	const tenth = t.observe("bash", { command: "npm test" });
+	assert.equal(tenth.blocked, true);
+	assert.equal(tenth.previous, 9);
+	// 清零后再攒满 10 次才拦
+	assert.equal(t.observe("bash", { command: "npm test" }).blocked, false);
+});
+
+check("重复调用：不同参数 / 不同工具各算各的", () => {
+	const t = createRepeatTracker(3);
+	t.observe("bash", { command: "a" });
+	t.observe("bash", { command: "b" });
+	t.observe("read", { path: "a" });
+	assert.equal(t.observe("bash", { command: "a" }).blocked, false); // 第 2 次
+	assert.equal(t.observe("bash", { command: "a" }).blocked, true);  // 第 3 次
+});
+
+check("重复调用：同一参数不同键序算同一个 key", () => {
+	const t = createRepeatTracker(2);
+	t.observe("edit", { path: "a", edits: [{ oldText: "x", newText: "y" }] });
+	assert.equal(t.observe("edit", { edits: [{ newText: "y", oldText: "x" }], path: "a" }).blocked, true);
+});
+
+check("重复调用：计数按进程独立（两个 tracker 互不影响）", () => {
+	const a = createRepeatTracker(2);
+	const b = createRepeatTracker(2);
+	a.observe("bash", { command: "x" });
+	assert.equal(b.observe("bash", { command: "x" }).blocked, false);
+});
+
 if (failures > 0) {
 	console.error(`\n${failures} failure(s)`);
 	process.exit(1);
 }
-console.log(`guard: ${DENY.length + ASK.length + ALLOW.length + 10} 组断言通过`);
+console.log(`guard: ${DENY.length + ASK.length + ALLOW.length + 15} 组断言通过`);

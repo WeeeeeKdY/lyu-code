@@ -13,6 +13,10 @@
  * 写操作作用域（可选）：`PI_GUARD_WRITE_SCOPE=cwd` 时，写文件落在会话目录（cwd）
  * 与 `guard.json` 的 `allowWrite` 白名单之外就要问。默认不启用 —— headless 下
  * 「写哪儿都要问」等于什么都做不了。
+ *
+ * 重复调用检测（可选，默认关）：`guard.json` 里写 `{"repeatLimit": 10}` 才开。
+ * 同一个（工具 + 参数）在本进程累计到阈值就拦一次（防模型原地打转），拦完清零；
+ * **按进程计数** —— 主会话 / 子代理 / workflow 节点各自一份，不通过环境变量共享。
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
@@ -24,6 +28,11 @@ import {
 	judgeWriteScope,
 	type Verdict,
 } from "../src/guard/rules.ts";
+import {
+	createRepeatTracker,
+	normalizeRepeatLimit,
+	DEFAULT_REPEAT_LIMIT,
+} from "../src/guard/repeat.ts";
 
 type Mode = "off" | "audit" | "ask" | "strict";
 
@@ -38,25 +47,29 @@ interface GuardConfig {
 	allow: Set<string>;
 	/** 永远放行的写目录（`judgeWriteScope` 用，`~/` 展开） */
 	allowWrite: string[];
+	/** 重复调用检测的阈值；0 = 关（默认） */
+	repeatLimit: number;
 }
 
-/** 用户豁免：`~/.pi/agent/guard.json` 里的 `{ "allow": [...], "allowWrite": [...] }` */
+/** 用户豁免：`~/.pi/agent/guard.json` 里的 `{ "allow": [...], "allowWrite": [...], "repeatLimit": 10 }` */
 function loadConfig(): GuardConfig {
 	const path = join(agentDir(), "guard.json");
-	if (!existsSync(path)) return { allow: new Set(), allowWrite: [] };
+	if (!existsSync(path)) return { allow: new Set(), allowWrite: [], repeatLimit: 0 };
 	try {
 		const parsed = JSON.parse(readFileSync(path, "utf-8")) as {
 			allow?: string[];
 			allowWrite?: string[];
+			repeatLimit?: unknown;
 		};
 		return {
 			allow: new Set(Array.isArray(parsed.allow) ? parsed.allow : []),
 			allowWrite: Array.isArray(parsed.allowWrite)
 				? parsed.allowWrite.filter((dir) => typeof dir === "string" && dir)
 				: [],
+			repeatLimit: normalizeRepeatLimit(parsed.repeatLimit),
 		};
 	} catch {
-		return { allow: new Set(), allowWrite: [] };
+		return { allow: new Set(), allowWrite: [], repeatLimit: 0 };
 	}
 }
 
@@ -82,8 +95,42 @@ function preview(value: unknown, max = 400): string {
 export default function guardExtension(pi: any) {
 	const config = loadConfig();
 	const allowlist = config.allow;
+	// 重复调用检测：默认关（repeatLimit=0）；按进程计数，guard 在每个引擎进程里各加载一份，
+	// 子代理 / workflow 节点天然各有自己的账（不看环境变量，不继承父进程的计数）。
+	const repeat = createRepeatTracker(config.repeatLimit);
 
 	pi.on("tool_call", async (event: any, ctx: any) => {
+		// 重复调用检测独立于门禁模式：它防的是在原地打转，不是危险操作。
+		// 所以放在 `MODE === "off"` 之前，哪怕把门禁关了、只开这根保险丝也生效。
+		try {
+			const toolName = String(event?.toolName ?? "");
+			const input = event?.input ?? {};
+			const verdict = repeat.observe(toolName, input);
+			if (verdict.blocked) {
+				const summary = preview(toolName === "bash" ? input.command : input, 200);
+				audit({
+					tool: toolName,
+					input: summary,
+					level: "ask",
+					rule: "repeat-call",
+					decision: "blocked",
+					count: verdict.previous + 1,
+					limit: verdict.limit,
+					cwd: ctx?.cwd,
+				});
+				return {
+					block: true,
+					reason: [
+						`同一个 ${toolName} 调用（参数完全相同）已经重复 ${verdict.previous + 1} 次（repeatLimit=${verdict.limit}）—— 像是原地打转，已拦下这一次。`,
+						`调用内容：${summary}`,
+						`不要原样再试：换个做法（改参数、换工具、先查清原因）。若是用户要求你重复这个操作，跟他说一声为什么卡住。`,
+					].join("\n"),
+				};
+			}
+		} catch {
+			/* 计数器自己出错不该拦住这一轮 */
+		}
+
 		if (MODE === "off") return;
 		try {
 			const toolName = String(event?.toolName ?? "");
@@ -201,6 +248,7 @@ export default function guardExtension(pi: any) {
 					`模式：${MODE}${FAIL_CLOSED ? "（fail-closed）" : "（fail-open）"}`,
 					`写作用域：${WRITE_SCOPE}${WRITE_SCOPE === "cwd" ? `（白名单：${config.allowWrite.join(", ") || "无"}）` : ""}`,
 					`豁免规则：${allowlist.size > 0 ? [...allowlist].join(", ") : "无"}`,
+					`重复调用检测：${config.repeatLimit > 0 ? `开（阈值 ${config.repeatLimit}，按进程计数）` : `关（guard.json 里 repeatLimit 写 ${DEFAULT_REPEAT_LIMIT} 开启）`}`,
 					`审计：${AUDIT_PATH}`,
 					`改模式：PI_GUARD_MODE=off|audit|ask|strict；写作用域：PI_GUARD_WRITE_SCOPE=cwd`,
 				].join("\n"),
