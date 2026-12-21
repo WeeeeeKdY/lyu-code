@@ -420,8 +420,9 @@ $(if [ -n "$MCP_OK" ]; then printf '  MCP      %s（已写进 %s/mcp.json）\n' 
 下一步：
 
   1. 进任意项目跑 ${C_B}$APP_BIN${C_0}。第一次会问是否信任这个项目 —— 答「是」，否则扩展全不加载。
-  2. gitnexus 要先建索引才有东西可查：${C_B}gitnexus analyze .${C_0}
-  3. 看装了什么：${C_B}$APP_BIN list${C_0}、${C_B}$APP_BIN mcp list${C_0}
+  2. 选装扩展（记忆 / 守护 / 统计 / 技能开关…）：${C_B}$APP_BIN-init${C_0}
+  3. gitnexus 要先建索引才有东西可查：${C_B}gitnexus analyze .${C_0}
+  4. 看装了什么：${C_B}$APP_BIN list${C_0}、${C_B}$APP_BIN mcp list${C_0}
 
 ${C_WARN}注意${C_0}：TUI 里那条 "New version ... Run lyu update" 现在还别跟 —— 它指的还是上游 pi 的发布源，
       跟着做会把 pi 装回来。等自更新改指我们自己的源再用。
@@ -431,6 +432,21 @@ ${C_WARN}注意${C_0}：TUI 里那条 "New version ... Run lyu update" 现在还
   重跑本脚本即可升级。回退到旧版：${C_B}${NPM} i -g ${APP_PACKAGE}@<版本>${C_0}
   ${C_DIM}（npm 上当前最新是 0.1.4 —— 那是旧引擎，别用 @latest 升级）${C_0}
 EOF
+
+# ------------------------------------------------------- 选装（init 界面）
+
+# 装完就把 init 界面弹出来：选模型端点 + 选装扩展（记忆 / 守护 / 统计…）。
+# 非交互（管道、CI）或 dry-run 时不跑，免得卡在问句上。
+if [ "$DRY_RUN" != 1 ] && [ -t 0 ] && command -v "$APP_BIN" >/dev/null 2>&1; then
+	printf '\n%s要现在跑一次 %s-init 吗？%s（选模型端点 + 选装扩展：记忆 / 守护 / 统计…）[Y/n] ' \
+		"$C_B" "$APP_BIN" "$C_0"
+	answer=""
+	read -r answer || true
+	case "${answer:-y}" in
+		y|Y|yes|YES|"") "$APP_BIN-init" || warn "init 没跑完。想重试：$APP_BIN-init" ;;
+		*) info "跳过了。想选装扩展随时跑：$APP_BIN-init" ;;
+	esac
+fi
 
 if [ -n "$MCP_FAILED" ]; then
 	printf '\n%s没装上的：%s%s\n' "$C_WARN" "$(echo $MCP_FAILED)" "$C_0" >&2

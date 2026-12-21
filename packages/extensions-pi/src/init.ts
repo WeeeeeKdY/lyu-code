@@ -2,9 +2,10 @@
 /**
  * lyu-init —— 交互式初始化
  *
- * 只做两件引擎需要人帮忙的事：
+ * 只做三件引擎需要人帮忙的事：
  *   1. 接一个模型端点：写 `<agent-dir>/models.json`（引擎唯一认的模型配置入口）
- *   2. 建 `AGENTS.md`（项目约定，引擎会读）
+ *   2. 选装扩展：写 `<agent-dir>/settings.json` 的 `packages` 过滤条目（见 init-extensions.ts）
+ *   3. 建 `AGENTS.md`（项目约定，引擎会读）
  *
  * 以前这里还写 `.lyu/config.yaml` 的 `custom_provider` 和 `.lyu/extensions/` 的软链，
  * 新引擎两样都不认也不需要：模型只认 `models.json`，7 个扩展随包加载。
@@ -17,6 +18,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import { lyuAgentDir } from "./agent-dir.ts";
+import {
+	EXTENSION_CATALOG,
+	defaultSelection,
+	parseSelection,
+	settingsPathFor,
+	writeExtensionSelection,
+} from "./init-extensions.ts";
 
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 
@@ -134,8 +142,9 @@ async function main() {
 
 	const extensions = builtinExtensions();
 	if (extensions.length) {
-		console.log(`内置扩展: ${extensions.length} 个（随包加载，不用选、也不用装）`);
-		console.log(`  ${extensions.join("  ")}`);
+		console.log(
+			`扩展: ${EXTENSION_CATALOG.length} 个可选（下面第 2 步选装；默认推荐 ${defaultSelection().length} 个）`,
+		);
 	}
 	console.log("");
 
@@ -210,7 +219,41 @@ async function main() {
 			(existed ? `（${providerName} 原来就有，已替换这一项，其它 provider 没动）` : ""),
 	);
 
-	// ── 2. AGENTS.md ──────────────────────────────────────────
+	// ── 2. 扩展选装 ──────────────────────────────────────────
+
+	console.log("");
+	console.log("── 扩展选装 ──");
+	console.log("（[x] = 推荐默认；以后想改，重跑 lyu-init 或直接改 settings.json）");
+	console.log("");
+	const nameWidth = Math.max(...EXTENSION_CATALOG.map((ext) => ext.file.length));
+	EXTENSION_CATALOG.forEach((ext, index) => {
+		console.log(
+			`  ${String(index + 1).padStart(2)}. ${ext.defaultOn ? "[x]" : "[ ]"} ${ext.file.padEnd(nameWidth)}  ${ext.description}`,
+		);
+	});
+	console.log("");
+	const pick = (await question("装哪些？序号（1,3,5） / all / none，直接回车=默认: ")).trim();
+	if (closed) {
+		console.log("\n已取消。");
+		process.exit(0);
+	}
+	const selected = parseSelection(pick);
+	const packageRoot = path.resolve(__dirname, "..");
+	const settingsPath = settingsPathFor(lyuAgentDir());
+	let entry;
+	try {
+		({ entry } = writeExtensionSelection(settingsPath, packageRoot, selected));
+	} catch (err) {
+		console.log(`\n/${settingsPath} 写不了，扩展这一步跳过了：${(err as Error).message}`);
+		console.log("  你原来的 settings.json 没被改动。修好后重跑 lyu-init。");
+		entry = undefined;
+	}
+	if (entry) {
+		console.log(`✅ ${settingsPath}`);
+		console.log(`  ${selected.length}/${EXTENSION_CATALOG.length} 个扩展：${selected.join("  ") || "(一个都没选)"}`);
+	}
+
+	// ── 3. AGENTS.md ──────────────────────────────────────────
 
 	console.log("");
 	const agentsPath = path.join(cwd, "AGENTS.md");
@@ -233,6 +276,7 @@ async function main() {
 	console.log(`  端点:   ${providerName} (${api})`);
 	console.log(`  URL:    ${baseUrl}`);
 	console.log(`  模型:   ${modelName}`);
+	if (entry) console.log(`  扩展:   ${selected.length}/${EXTENSION_CATALOG.length}（${selected.join(", ") || "无"}）`);
 	console.log("");
 	console.log("下一步:");
 	let step = 1;

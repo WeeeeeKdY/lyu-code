@@ -56,11 +56,13 @@ OPENAI_API_KEY=sk-... lyu
 ANTHROPIC_API_KEY=... lyu
 ```
 
-不想手写配置就跑向导（选个预设，它写 `models.json` + `AGENTS.md`）：
+不想手写配置就跑向导（选个预设写 `models.json`，**选装扩展**写进 `settings.json`，再建 `AGENTS.md`）：
 
 ```bash
 lyu-init
 ```
+
+扩展默认只勾「装了就工作」的那几个；magpie / codegraph / render-ui / plannotator-auto / trace-recorder 要另装东西才成立，默认不选。想改随时重跑 `lyu-init`，或直接改 `~/.lyu/agent/settings.json` 里那条 `packages`。
 
 要接 Ollama / vLLM / 任何 OpenAI 兼容端点，也可以直接写 `~/.lyu/agent/models.json`：
 
