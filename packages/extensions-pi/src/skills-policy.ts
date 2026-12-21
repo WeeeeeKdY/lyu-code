@@ -15,10 +15,13 @@
  * 策略文件放在项目的引擎配置目录里（lux → `.lux/`，pi → `.pi/`，lyu → `.lyu/`），
  * 和项目级 skills/settings 并排，可以进 git：
  *
- *   <cwd>/.lux/skills.json
+ *   <cwd>/.lux/skills.json      本 workspace（只管这个目录）
+ *   ~/.lux/agent/skills.json    全局（所有 workspace 都生效，就是 <agentDir>/skills.json）
+ *
  *   { "version": 1, "disabled": ["video-editing", "figma", "video-*"], "updatedAt": "…" }
  *
- * 只认名字（精确）和简单 glob（`*`、`?`）—— 够用且不可能误伤。
+ * 两层取并集生效（同一个 skill 两层都写了也只算一次）。只认名字（精确）和简单 glob
+ * （`*`、`?`）—— 够用且不可能误伤。
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -95,10 +98,17 @@ function normalizeDisabled(value: unknown): string[] {
 	return out;
 }
 
-/** 读策略文件。文件不存在 / 坏了都当「空策略」，不让它把会话搞挂。 */
-export function readPolicy(cwd: string, brand: string = brandDir()): SkillsPolicy {
+export type PolicyScope = "workspace" | "global";
+
+/** 全局策略文件：`<agentDir>/skills.json`（所有 workspace 都生效）。 */
+export function globalPolicyPath(): string {
+	return join(agentDir(), POLICY_FILE);
+}
+
+/** 读任意一份策略文件；缺 / 坏都当空。 */
+function readPolicyFile(file: string): SkillsPolicy {
 	try {
-		const parsed = JSON.parse(readFileSync(existingPolicyPath(cwd, brand), "utf8")) as {
+		const parsed = JSON.parse(readFileSync(file, "utf8")) as {
 			version?: unknown;
 			disabled?: unknown;
 			updatedAt?: unknown;
@@ -113,9 +123,8 @@ export function readPolicy(cwd: string, brand: string = brandDir()): SkillsPolic
 	}
 }
 
-/** 写策略文件（`<cwd>/<brand>/skills.json`），返回实际写入的路径。 */
-export function writePolicy(cwd: string, disabled: readonly string[], brand: string = brandDir()): string {
-	const file = policyPath(cwd, brand);
+/** 写任意一份策略文件。 */
+function writePolicyFile(file: string, disabled: readonly string[]): string {
 	const policy: SkillsPolicy = {
 		version: POLICY_VERSION,
 		disabled: normalizeDisabled(disabled),
@@ -124,6 +133,44 @@ export function writePolicy(cwd: string, disabled: readonly string[], brand: str
 	mkdirSync(dirname(file), { recursive: true });
 	writeFileSync(file, `${JSON.stringify(policy, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
 	return file;
+}
+
+/** 读本 workspace 的策略文件（`<cwd>/<brand>/skills.json`）。 */
+export function readPolicy(cwd: string, brand: string = brandDir()): SkillsPolicy {
+	return readPolicyFile(existingPolicyPath(cwd, brand));
+}
+
+/** 写本 workspace 的策略文件，返回实际写入的路径。 */
+export function writePolicy(cwd: string, disabled: readonly string[], brand: string = brandDir()): string {
+	return writePolicyFile(policyPath(cwd, brand), disabled);
+}
+
+/** 读全局策略（`<agentDir>/skills.json`）。 */
+export function readGlobalPolicy(): SkillsPolicy {
+	return readPolicyFile(globalPolicyPath());
+}
+
+/** 写全局策略，返回实际写入的路径。 */
+export function writeGlobalPolicy(disabled: readonly string[]): string {
+	return writePolicyFile(globalPolicyPath(), disabled);
+}
+
+/** 两层策略合并后的结果：`disabled` 就是 `before_agent_start` 里实际用的那份。 */
+export interface EffectivePolicy {
+	workspace: string[];
+	global: string[];
+	/** 并集，全局的在前（去重）。 */
+	disabled: string[];
+}
+
+export function readEffectivePolicy(cwd: string, brand: string = brandDir()): EffectivePolicy {
+	const workspace = readPolicy(cwd, brand).disabled;
+	const global = readGlobalPolicy().disabled;
+	const disabled: string[] = [];
+	for (const pattern of [...global, ...workspace]) {
+		if (!disabled.includes(pattern)) disabled.push(pattern);
+	}
+	return { workspace, global, disabled };
 }
 
 /**

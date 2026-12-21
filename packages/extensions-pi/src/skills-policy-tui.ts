@@ -4,9 +4,14 @@
  * 什么时候用：`ctx.mode === "tui"`（终端里 `lux` / `pi`）。Lux-desktop 走 RPC，
  * 那条路开的是网页面板（见 extensions/skills-policy.ts）。
  *
+ * 两个作用域（按 `g` 切）：
+ *   - 本 workspace：`<cwd>/<brand>/skills.json`
+ *   - 全局：`<agentDir>/skills.json`（所有 workspace 都生效）
+ *
  * 按键：
  *   ↑/↓        移动
- *   空格       勾选/取消（取消 = 本 workspace 启用）
+ *   空格       勾选/取消（当前作用域）
+ *   g          切换作用域（本 workspace ↔ 全局）
  *   字母       过滤（按 name / description 子串）
  *   Backspace  删过滤字
  *   Enter      保存并关闭
@@ -61,11 +66,15 @@ export function truncateVisible(text: string, width: number): string {
 	return `${out}…`;
 }
 
+export type TuiPolicyScope = "workspace" | "global";
+
 export interface TuiSkillRow {
 	name: string;
 	description: string;
 	scope: string;
 	disabled: boolean;
+	disabledWorkspace: boolean;
+	disabledGlobal: boolean;
 	globallyDisabled: boolean;
 	matchedBy: string[];
 	chars: number;
@@ -95,21 +104,42 @@ export interface TuiContext {
 
 const PAGE = 14;
 
+/** 一个作用域里的 pattern 列表是否命中这个 skill 名（精确或 `*`/`?` glob）。 */
+function patternMatches(pattern: string, name: string): boolean {
+	const p = pattern.trim().toLowerCase();
+	const n = name.trim().toLowerCase();
+	if (!p || !n) return false;
+	if (!/[*?]/.test(p)) return p === n;
+	const regex = new RegExp(
+		`^${p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`,
+	);
+	return regex.test(n);
+}
+
+export interface TuiEditResult {
+	scope: TuiPolicyScope;
+	disabled: string[];
+}
+
 /**
- * 在终端里编辑「本 workspace 禁用哪些 skill」。
- * 返回新的 disabled 模式列表；用户取消返回 undefined（不写盘）。
+ * 在终端里编辑禁用清单（可切本 workspace / 全局）。
+ *
+ * 返回 `{ scope, disabled }`：用户在哪个作用域里按的 Enter、那层的 pattern 列表；
+ * 用户取消返回 undefined（不写盘）。
  */
 export async function editSkillsInTui(
 	ctx: TuiContext,
 	rows: readonly TuiSkillRow[],
-	patterns: readonly string[],
-): Promise<string[] | undefined> {
+	patterns: { workspace: readonly string[]; global: readonly string[] },
+): Promise<TuiEditResult | undefined> {
 	if (typeof ctx.ui?.custom !== "function") return undefined;
 
-	return ctx.ui.custom<string[] | undefined>(
+	return ctx.ui.custom<TuiEditResult | undefined>(
 		(tui, theme, keybindings, done) => {
-			/** 工作副本：用户按空格改这个，Enter 才写盘。 */
-			let disabled = [...patterns];
+			/** 工作副本：用户按空格改这两份，Enter 才写盘（写用户最后所在的那个作用域）。 */
+			let workspace = [...patterns.workspace];
+			let global = [...patterns.global];
+			let scope: TuiPolicyScope = "workspace";
 			let filter = "";
 			let cursor = 0;
 			let top = 0;
@@ -122,6 +152,14 @@ export async function editSkillsInTui(
 				cachedLines = undefined;
 			};
 
+			/** 当前作用域正在编辑的 pattern 列表（可写）。 */
+			const current = (): string[] => (scope === "global" ? global : workspace);
+			const setCurrent = (next: string[]) => {
+				if (scope === "global") global = next;
+				else workspace = next;
+			};
+			const scopeLabel = () => (scope === "global" ? "全局（所有 workspace）" : "本 workspace");
+
 			const filtered = (): TuiSkillRow[] => {
 				const q = filter.trim().toLowerCase();
 				if (!q) return [...rows];
@@ -131,41 +169,27 @@ export async function editSkillsInTui(
 				);
 			};
 
-			const isDisabled = (row: TuiSkillRow): boolean => {
-				const name = row.name.toLowerCase();
-				return disabled.some((raw) => {
-					const pattern = raw.trim().toLowerCase();
-					if (!pattern) return false;
-					if (!/[*?]/.test(pattern)) return pattern === name;
-					const regex = new RegExp(
-						`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`,
-					);
-					return regex.test(name);
-				});
-			};
+			const disabledInScope = (row: TuiSkillRow): boolean =>
+				current().some((pattern) => patternMatches(pattern, row.name));
 
 			const toggle = (row: TuiSkillRow): void => {
 				if (row.globallyDisabled) {
 					hint = `${row.name} 由 frontmatter disable-model-invocation 全局关闭，这里改不了`;
 					return;
 				}
-				if (isDisabled(row)) {
+				const list = current();
+				if (disabledInScope(row)) {
 					// 启用：去掉精确名字；如果还被 glob 命中，提示改策略文件
-					const globMatched = disabled.filter((raw) => {
-						const pattern = raw.trim().toLowerCase();
-						if (!/[*?]/.test(pattern)) return false;
-						const regex = new RegExp(
-							`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`,
-						);
-						return regex.test(row.name.toLowerCase());
-					});
+					const globMatched = list.filter(
+						(pattern) => /[*?]/.test(pattern) && patternMatches(pattern, row.name),
+					);
 					if (globMatched.length > 0) {
 						hint = `仍被 pattern 命中：${globMatched.join(", ")}（请改策略文件）`;
 						return;
 					}
-					disabled = disabled.filter((item) => item.trim().toLowerCase() !== row.name.toLowerCase());
+					setCurrent(list.filter((item) => item.trim().toLowerCase() !== row.name.toLowerCase()));
 				} else {
-					disabled = [...disabled, row.name];
+					setCurrent([...list, row.name]);
 				}
 				hint = "";
 			};
@@ -181,15 +205,23 @@ export async function editSkillsInTui(
 					if (cursor >= top + PAGE) top = cursor - PAGE + 1;
 					if (top > Math.max(0, list.length - PAGE)) top = Math.max(0, list.length - PAGE);
 
-					const disabledCount = rows.filter((row) => isDisabled(row)).length;
+					const workspaceCount = rows.filter((row) => workspace.some((p) => patternMatches(p, row.name))).length;
+					const globalCount = rows.filter((row) => global.some((p) => patternMatches(p, row.name))).length;
 					const lines: string[] = [];
 					lines.push(
 						truncateVisible(
-							`本 workspace 的 skill：共 ${rows.length}，禁用 ${disabledCount}${filter ? `，过滤「${filter}」→ ${list.length}` : ""}`,
+							`作用域：${scopeLabel()} —— 禁用 ${scope === "global" ? globalCount : workspaceCount} 个` +
+								`（全局 ${globalCount} / 本 workspace ${workspaceCount}）` +
+								`${filter ? `　过滤「${filter}」→ ${list.length}` : ""}`,
 							width,
 						),
 					);
-					lines.push(theme.fg("dim", truncateVisible("↑↓ 移动　空格 勾选/取消　字母 过滤　Enter 保存　Esc 取消", width)));
+					lines.push(
+						theme.fg(
+							"dim",
+							truncateVisible("↑↓ 移动　空格 勾选　g 切作用域（全局/本 workspace）　字母 过滤　Enter 保存　Esc 取消", width),
+						),
+					);
 					lines.push("");
 
 					const visible = list.slice(top, top + PAGE);
@@ -199,21 +231,24 @@ export async function editSkillsInTui(
 					visible.forEach((row, index) => {
 						const absoluteIndex = top + index;
 						const isCursor = absoluteIndex === cursor;
-						const off = isDisabled(row) || row.globallyDisabled;
-						const box = row.globallyDisabled ? "–" : isDisabled(row) ? "✗" : "✓";
+						const offHere = disabledInScope(row);
+						const offOther = scope === "global" ? row.disabledWorkspace : row.disabledGlobal;
+						const box = row.globallyDisabled ? "–" : offHere ? "✗" : "✓";
 						const marker = `${isCursor ? "›" : " "} ${box} `;
 						const suffix = row.globallyDisabled
 							? " [全局关闭]"
-							: isDisabled(row)
-								? " [禁用]"
-								: "";
+							: offHere
+								? scope === "global"
+									? " [全局禁用]"
+									: " [禁用]"
+								: offOther
+									? scope === "global"
+										? " [本 workspace 禁用]"
+										: " [全局禁用]"
+									: "";
 						const text = truncateVisible(`${marker}${row.name}${suffix}  ${row.description}`, width);
 						lines.push(
-							isCursor
-								? theme.fg("accent", text)
-								: off
-									? theme.fg("dim", text)
-									: text,
+							isCursor ? theme.fg("accent", text) : offHere || row.globallyDisabled ? theme.fg("dim", text) : text,
 						);
 					});
 					if (list.length > PAGE) {
@@ -225,7 +260,12 @@ export async function editSkillsInTui(
 						);
 					}
 					lines.push("");
-					lines.push(theme.fg(hint ? "warning" : "dim", truncateVisible(hint || "Enter 保存到策略文件（下一轮生效）", width)));
+					lines.push(
+						theme.fg(
+							hint ? "warning" : "dim",
+							truncateVisible(hint || "Enter 保存到策略文件（下一轮生效）", width),
+						),
+					);
 					cachedLines = lines;
 					return lines;
 				},
@@ -236,7 +276,7 @@ export async function editSkillsInTui(
 					} else if (keybindings.matches(data, "tui.select.down")) {
 						cursor = (cursor + 1) % Math.max(1, list.length);
 					} else if (keybindings.matches(data, "tui.select.confirm")) {
-						done([...disabled]);
+						done({ scope, disabled: [...current()] });
 						return;
 					} else if (keybindings.matches(data, "tui.select.cancel")) {
 						if (filter) {
@@ -247,6 +287,9 @@ export async function editSkillsInTui(
 							done(undefined);
 							return;
 						}
+					} else if (data === "g") {
+						scope = scope === "global" ? "workspace" : "global";
+						hint = "";
 					} else if (data === " ") {
 						const row = list[cursor];
 						if (!row) return;
@@ -269,6 +312,6 @@ export async function editSkillsInTui(
 				},
 			};
 		},
-		{ blocked: { kind: "question", message: "选择在本 workspace 禁用的 skill" } },
+		{ blocked: { kind: "question", message: "选择要禁用的 skill（g 切全局/本 workspace）" } },
 	);
 }

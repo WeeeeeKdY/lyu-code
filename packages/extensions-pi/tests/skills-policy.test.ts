@@ -147,7 +147,7 @@ try {
 			const base = `http://127.0.0.1:${match![1]}`;
 
 			const html = await fetch(`${base}/`).then((r) => r.text());
-			ok("首页是 HTML", html.includes("skills · 本 workspace 开关"));
+			ok("首页是 HTML", html.includes("skills · 开关"));
 
 			const state = (await fetch(`${base}/api/state`).then((r) => r.json())) as {
 				rows: { name: string; disabled: boolean; matchedBy: string[] }[];
@@ -179,7 +179,103 @@ try {
 		});
 	});
 
-	await check("TUI 组件：空格切换、glob 命中时拒绝启用、Enter 返回新策略", async () => {
+	await check("全局策略：<agentDir>/skills.json + 与 workspace 取并集（去重）", () => {
+		const cwd = join(root, "proj-g");
+		mkdirSync(cwd, { recursive: true });
+		ok("全局路径在 agentDir 下", policies.globalPolicyPath() === join(agentDir, "skills.json"));
+		ok("初始为空", policies.readGlobalPolicy().disabled.length === 0);
+
+		policies.writeGlobalPolicy(["video-*", "figma"]);
+		ok(
+			"写读一致",
+			JSON.stringify(policies.readGlobalPolicy().disabled) === JSON.stringify(["video-*", "figma"]),
+		);
+		policies.writePolicy(cwd, ["guard"]);
+		const eff = policies.readEffectivePolicy(cwd);
+		ok("并集：全局的在前", JSON.stringify(eff.disabled) === JSON.stringify(["video-*", "figma", "guard"]));
+		ok(
+			"两层各自分得清",
+			JSON.stringify(eff.workspace) === JSON.stringify(["guard"]) &&
+				JSON.stringify(eff.global) === JSON.stringify(["video-*", "figma"]),
+		);
+
+		policies.writePolicy(cwd, ["figma"]);
+		ok(
+			"两层都写了同一个 pattern 时只算一次",
+			JSON.stringify(policies.readEffectivePolicy(cwd).disabled) === JSON.stringify(["video-*", "figma"]),
+		);
+
+		// 收拾干净，别影响后面的用例
+		policies.writeGlobalPolicy([]);
+		policies.writePolicy(cwd, []);
+	});
+
+	await check("HTTP /api/policy 支持 scope=global（写到全局文件）", async () => {
+		const cwd = join(root, "proj-http-global");
+		mkdirSync(cwd, { recursive: true });
+		const handlers2: Record<string, Function> = {};
+		const commands2: Record<string, { handler: Function }> = {};
+		const messages2: string[] = [];
+		const ext2 = (await import("../extensions/skills-policy.ts")).default;
+		ext2({
+			on: (event: string, handler: Function) => {
+				handlers2[event] = handler;
+			},
+			registerCommand: (name: string, def: { handler: Function }) => {
+				commands2[name] = def;
+			},
+			sendMessage: (msg: { content?: string }) => {
+				if (msg?.content) messages2.push(msg.content);
+			},
+			getMcpServers: () => [],
+		});
+		handlers2.before_agent_start({
+			systemPromptOptions: { cwd, skills: [skill("alpha"), skill("figma")] },
+		});
+		await commands2.skills.handler("", { mode: "rpc" });
+		const match = /http:\/\/127\.0\.0\.1:(\d+)\//.exec(messages2.join("\n"));
+		ok("起了服务", match !== null);
+		const base = `http://127.0.0.1:${match![1]}`;
+
+		const res = await fetch(`${base}/api/policy`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ disabled: ["figma"], scope: "global" }),
+		});
+		ok("POST 200", res.ok === true);
+		ok(
+			"写到了全局文件",
+			JSON.stringify(JSON.parse(readFileSync(join(agentDir, "skills.json"), "utf8")).disabled) ===
+				JSON.stringify(["figma"]),
+		);
+		ok("workspace 文件没被碰（不存在）", existsSync(join(cwd, ".lux", "skills.json")) === false);
+
+		const state = (await fetch(`${base}/api/state`).then((r) => r.json())) as {
+			patternsGlobal: string[];
+			patternsWorkspace: string[];
+			summary: { disabledByGlobal: number; disabledByWorkspace: number };
+			rows: { name: string; disabledGlobal: boolean; disabledWorkspace: boolean }[];
+		};
+		ok("state 带 patternsGlobal", JSON.stringify(state.patternsGlobal) === JSON.stringify(["figma"]));
+		ok("state 的 workspace 是空", JSON.stringify(state.patternsWorkspace) === JSON.stringify([]));
+		ok(
+			"figma 标成 disabledGlobal",
+			state.rows.find((r) => r.name === "figma")?.disabledGlobal === true &&
+				state.rows.find((r) => r.name === "alpha")?.disabledGlobal === false,
+		);
+		ok("summary 分开计数", state.summary.disabledByGlobal === 1 && state.summary.disabledByWorkspace === 0);
+
+		// 全局也参与 before_agent_start 的过滤
+		const options = { cwd, skills: [skill("alpha"), skill("figma")] };
+		handlers2.before_agent_start({ systemPromptOptions: options });
+		ok("figma 被全局策略过滤掉", options.skills.map((s) => s.name).join(",") === "alpha");
+
+		// 清掉全局策略
+		policies.writeGlobalPolicy([]);
+		handlers2.session_shutdown?.();
+	});
+
+	await check("TUI 组件：空格切换、g 切作用域、glob 命中时拒绝启用、Enter 返回 {scope, disabled}", async () => {
 		const { editSkillsInTui, visibleWidth, truncateVisible } = await import("../src/skills-policy-tui.ts");
 
 		ok("宽度：中文算 2 列", visibleWidth("ab中文") === 6);
@@ -189,9 +285,39 @@ try {
 		);
 
 		const rows = [
-			{ name: "alpha", description: "a", scope: "user", disabled: false, globallyDisabled: false, matchedBy: [], chars: 100 },
-			{ name: "video-editing", description: "v", scope: "user", disabled: true, globallyDisabled: false, matchedBy: ["video-*"], chars: 200 },
-			{ name: "figma", description: "f", scope: "user", disabled: false, globallyDisabled: false, matchedBy: [], chars: 150 },
+			{
+				name: "alpha",
+				description: "a",
+				scope: "user",
+				disabled: false,
+				disabledWorkspace: false,
+				disabledGlobal: false,
+				globallyDisabled: false,
+				matchedBy: [],
+				chars: 100,
+			},
+			{
+				name: "video-editing",
+				description: "v",
+				scope: "user",
+				disabled: true,
+				disabledWorkspace: true,
+				disabledGlobal: false,
+				globallyDisabled: false,
+				matchedBy: ["video-*"],
+				chars: 200,
+			},
+			{
+				name: "figma",
+				description: "f",
+				scope: "user",
+				disabled: false,
+				disabledWorkspace: false,
+				disabledGlobal: false,
+				globallyDisabled: false,
+				matchedBy: [],
+				chars: 150,
+			},
 		];
 		const KEY: Record<string, string> = {
 			"\u001b[A": "tui.select.up",
@@ -217,12 +343,30 @@ try {
 		});
 
 		// 光标在 alpha → 空格禁用；↓ 到 video-editing（被 glob 命中）按空格应被拒；↓ 到 figma → 禁用；Enter
-		const next = await editSkillsInTui(makeCtx([" ", "\u001b[B", " ", "\u001b[B", " ", "\r"]) as any, rows, ["video-*"]);
-		ok("alpha 被加入禁用", Array.isArray(next) && next.includes("alpha") === true);
-		ok("原来的 video-* 保留", next?.includes("video-*") === true);
-		ok("figma 被禁用", next?.includes("figma") === true);
+		const res = await editSkillsInTui(
+			makeCtx([" ", "\u001b[B", " ", "\u001b[B", " ", "\r"]) as any,
+			rows,
+			{ workspace: ["video-*"], global: [] },
+		);
+		ok("在 workspace 作用域", res?.scope === "workspace");
+		ok("alpha 被加入禁用", res?.disabled.includes("alpha") === true);
+		ok("原来的 video-* 保留", res?.disabled.includes("video-*") === true);
+		ok("figma 被禁用", res?.disabled.includes("figma") === true);
 
-		const cancelled = await editSkillsInTui(makeCtx(["\u001b"]) as any, rows, ["video-*"]);
+		// 按 g 切到全局，再空格禁用 alpha → 返回 scope=global
+		const resGlobal = await editSkillsInTui(
+			makeCtx(["g", " ", "\r"]) as any,
+			rows,
+			{ workspace: [], global: [] },
+		);
+		ok("g 切到 global", resGlobal?.scope === "global");
+		ok("全局里禁了 alpha", resGlobal?.disabled.includes("alpha") === true);
+		ok("全局里没有 workspace 的 pattern", resGlobal?.disabled.includes("video-*") === false);
+
+		const cancelled = await editSkillsInTui(makeCtx(["\u001b"]) as any, rows, {
+			workspace: ["video-*"],
+			global: [],
+		});
 		ok("Esc 返回 undefined（不修改）", cancelled === undefined);
 
 		ok("渲染出 key hint", /Enter 保存/.test(rendered));
