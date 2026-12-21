@@ -176,6 +176,55 @@ console.log("场景 1：普通 turn");
 			if (end.name !== "bash" || end.isError !== false) throw new Error(JSON.stringify(end));
 		});
 
+		check("每条事件都带 kind（{domain}.{action}）和 processed_at", () => {
+			if (sse.events.length === 0) throw new Error("一条事件都没收到");
+			for (const event of sse.events) {
+				if (typeof event.kind !== "string" || !event.kind.includes(".")) {
+					throw new Error(`kind 不对：${JSON.stringify(event).slice(0, 160)}`);
+				}
+				if (Number.isNaN(Date.parse(event.processed_at))) {
+					throw new Error(`processed_at 不对：${JSON.stringify(event).slice(0, 160)}`);
+				}
+			}
+		});
+
+		check("规范名齐全：agent.message / agent.tool_use / agent.tool_result / span.start / span.end", () => {
+			const kinds = new Set(sse.events.map((e) => e.kind));
+			for (const kind of ["agent.message", "agent.tool_use", "agent.tool_result", "span.start", "span.end"]) {
+				if (!kinds.has(kind)) throw new Error(`没收到 kind=${kind}；实际有：${[...kinds].join(", ")}`);
+			}
+		});
+
+		check("turn_start 与 turn_done 的 spanId 对得上", () => {
+			const start = sse.events.find((e) => e.type === "turn_start");
+			const end = sse.events.find((e) => e.type === "turn_done");
+			if (!start?.spanId) throw new Error(`turn_start 没带 spanId：${JSON.stringify(start)}`);
+			if (start.spanId !== end?.spanId) throw new Error(`spanId 对不上：${start.spanId} vs ${end?.spanId}`);
+		});
+
+		check("turn_done 带 stop_reason（对外统一 snake_case）", () => {
+			const end = sse.events.find((e) => e.type === "turn_done");
+			if (end.stop_reason !== "end_turn") throw new Error(JSON.stringify(end));
+		});
+
+		check("会话状态机：running → idle，且 idle 那条带 stop_reason", () => {
+			const statuses = sse.events.filter((e) => e.type === "session_status").map((e) => e.status);
+			if (!statuses.includes("running")) throw new Error(`没看到 running：${statuses.join(",")}`);
+			const idle = sse.events.filter((e) => e.type === "session_status" && e.status === "idle").pop();
+			if (!idle) throw new Error(`没看到 idle：${statuses.join(",")}`);
+			if (idle.stop_reason !== "end_turn") throw new Error(`idle 事件缺 stop_reason：${JSON.stringify(idle)}`);
+		});
+
+		const stateRes = await (await fetch(`${base}/sessions/${created.sessionId}/state`)).json();
+		check("GET /sessions/:id/state 回 idle（turn 跑完了）", () => {
+			if (stateRes.status !== "idle") throw new Error(JSON.stringify(stateRes));
+		});
+
+		const unknownState = await fetch(`${base}/sessions/不存在的会话/state`);
+		check("GET /sessions/:id/state 给不存在的会话 → 404", () => {
+			if (unknownState.status !== 404) throw new Error(`status=${unknownState.status}`);
+		});
+
 		const waited = await fetch(`${base}/sessions/${created.sessionId}/prompt?wait=1`, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
@@ -348,6 +397,11 @@ console.log("\n场景 4：会话文件管理（title / history 删除）");
 			const s = listed.sessions.find((x) => x.sessionId === sessionId);
 			if (!s) throw new Error("没列出目标会话");
 			if (s.title !== "第一句") throw new Error(`title=${s.title}`);
+		});
+		check("列表项带上会话状态（不在这进程里跑的是 running=false / status=null）", () => {
+			const s = listed.sessions.find((x) => x.sessionId === sessionId);
+			if (s.running !== false) throw new Error(`running=${s.running}`);
+			if (s.status !== null) throw new Error(`status=${s.status}`);
 		});
 
 		const titleRes = await fetch(`${base}/sessions/${sessionId}/title`, {

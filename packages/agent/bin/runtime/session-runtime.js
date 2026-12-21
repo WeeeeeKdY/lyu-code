@@ -7,14 +7,22 @@
  * 后面来了就在队列里等，不并发。
  *
  * 对外只发**标准事件**（和 ACP 无关，两个传输层都消费它）：
- *   text_delta        { text }
- *   thinking_delta    { text }
- *   tool_start        { id, name, args }
- *   tool_end          { id, name, isError, durationMs, output }
- *   permission_request{ requestId, title, message }   扩展要审批（guard 的 ctx.ui.confirm）
- *   permission_result { requestId, confirmed, timedOut }   审批的结果（回了哪一条）
- *   turn_done         { stopReason }
- *   stderr            { text }（调试用）
+ *   text_delta        { text }                        kind=agent.message
+ *   thinking_delta    { text }                        kind=agent.thinking
+ *   tool_start        { id, name, args }              kind=agent.tool_use
+ *   tool_end          { id, name, isError, durationMs, output }  kind=agent.tool_result
+ *   permission_request{ requestId, title, message }   kind=user.tool_confirmation
+ *   permission_result { requestId, confirmed, timedOut }  kind=user.tool_confirmation_result
+ *   turn_start        { spanId }                      kind=span.start
+ *   turn_done         { stopReason, stop_reason, spanId }  kind=span.end
+ *   session_status    { status, stop_reason? }        kind=session.status
+ *   stderr            { text }（调试用）              kind=runtime.log
+ *
+ * 每条事件都额外带 `kind`（对外的 `{domain}.{action}` 规范名，见 event-schema.js）
+ * 和 `processed_at`（runtime 处理它的时刻）。`type` 保持原样 —— 老消费者不用改。
+ *
+ * 会话状态机（session.status 的 status）：idle → running → idle / completed / failed。
+ * 以前只有一个内部的 `busy` 布尔，外部根本看不出「这个会话现在是跑着还是闲着」。
  *
  * 权限：引擎在 rpc 模式下 `ctx.hasUI` 为真，guard 的 ask 级操作会调 `ctx.ui.confirm` →
  * 发一条 `extension_ui_request`（method=confirm）然后**等回话**。等不到就永远挂着，
@@ -26,6 +34,12 @@ import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import { RpcClient } from "./rpc-client.js";
 import { claimSessionLock, releaseSessionLock, SessionBusyError } from "./session-lock.js";
+import {
+	SESSION_STATUS,
+	decorateEvent,
+	nextSessionStatus,
+	sessionStatusEvent,
+} from "./event-schema.js";
 
 /** 审批没人回话就等这么久，然后按拒绝回（别让引擎无限挂着）。 */
 const PERMISSION_TIMEOUT_MS = Number(process.env.LYU_PERMISSION_TIMEOUT_MS ?? 120_000);
@@ -110,6 +124,25 @@ export class SessionRuntime extends EventEmitter {
 		this.sessions = new Map();
 	}
 
+	/** 发一条对外事件：统一盖 `sessionId` / `kind` / `processed_at`。 */
+	#emit(session, event) {
+		this.emit("event", decorateEvent(event, session.id));
+	}
+
+	/**
+	 * 会话状态转移 + 发一条 `session.status`。
+	 *
+	 * 状态没变就不发（`force` 除外，创建时用它打一个初始快照）——
+	 * 高频事件里刷重复状态只会逼消费者去写去重代码。
+	 */
+	#setStatus(session, next, detail = {}) {
+		const status = nextSessionStatus(session.status, next);
+		if (status === session.status && !detail.force) return status;
+		session.status = status;
+		this.#emit(session, sessionStatusEvent(status, detail));
+		return status;
+	}
+
 	/**
 	 * 开一个 session（= 起一个 `lyu --mode rpc` 子进程）。
 	 *
@@ -145,6 +178,10 @@ export class SessionRuntime extends EventEmitter {
 			/** 单写者链：下一个 prompt 等上一个结束 */
 			chain: Promise.resolve(),
 			busy: false,
+			/** 对外状态机的当前值（idle / running / completed / failed） */
+			status: SESSION_STATUS.IDLE,
+			/** 当前 turn 的 span id（span.start / span.end 靠它对上） */
+			spanId: null,
 			/** 同一次 turn 里等待 turn_done 的回调 */
 			onSettled: null,
 			/** 还没回话的审批：requestId → { timer, rule } */
@@ -163,8 +200,7 @@ export class SessionRuntime extends EventEmitter {
 					if (!client.closed) {
 						client.notify("extension_ui_response", { id: event.requestId, confirmed: true });
 					}
-					this.emit("event", {
-						sessionId: session.id,
+					this.#emit(session, {
 						type: "permission_result",
 						requestId: event.requestId,
 						confirmed: true,
@@ -189,11 +225,17 @@ export class SessionRuntime extends EventEmitter {
 				const settle = session.onSettled;
 				session.onSettled = null;
 				session.busy = false;
+				// 对外统一成 snake_case（对外契约），camelCase 留着给现有消费者
+				event.stop_reason = event.stopReason;
+				if (session.spanId) event.spanId = session.spanId;
 				settle?.(event.stopReason);
 			}
-			this.emit("event", { sessionId: session.id, ...event });
+			this.#emit(session, event);
+			if (event.type === "turn_done") {
+				this.#setStatus(session, SESSION_STATUS.IDLE, { stopReason: event.stopReason });
+			}
 		});
-		client.on("stderr", (text) => this.emit("event", { sessionId: session.id, type: "stderr", text }));
+		client.on("stderr", (text) => this.#emit(session, { type: "stderr", text }));
 		client.on("exit", ({ code, signal }) => {
 			releaseSessionLock(session.sessionFile);
 			for (const { timer } of session.pendingPermissions.values()) clearTimeout(timer);
@@ -202,10 +244,16 @@ export class SessionRuntime extends EventEmitter {
 			session.onSettled = null;
 			settle?.(signal ? "cancelled" : "end_turn");
 			this.sessions.delete(session.id);
-			this.emit("event", {
-				sessionId: session.id,
+			const stopReason = signal ? "cancelled" : "end_turn";
+			this.#emit(session, {
 				type: "turn_done",
-				stopReason: signal ? "cancelled" : "end_turn",
+				stopReason,
+				stop_reason: stopReason,
+				...(session.spanId ? { spanId: session.spanId } : {}),
+			});
+			// 进程收摊：正常退出算 completed，被打死/非 0 算 failed
+			this.#setStatus(session, code === 0 ? SESSION_STATUS.COMPLETED : SESSION_STATUS.FAILED, {
+				reason: signal ? `signal:${signal}` : `exit:${code}`,
 			});
 			this.emit("exit", { sessionId: session.id, code, signal });
 		});
@@ -242,7 +290,16 @@ export class SessionRuntime extends EventEmitter {
 			}
 		}
 
+		// 初始快照：订阅者不用等第一个事件就知道「现在是 idle」
+		this.#setStatus(session, SESSION_STATUS.IDLE, { reason: "created", force: true });
+
 		return { sessionId: session.id, cwd, sessionFile: session.sessionFile };
+	}
+
+	/** 这个会话当前状态（不在本进程里跑的会话返回 null）。 */
+	sessionStatus(sessionId) {
+		const session = this.sessions.get(sessionId);
+		return session ? session.status : null;
 	}
 
 	/** 这个会话是不是正在本进程里跑着。 */
@@ -310,6 +367,11 @@ export class SessionRuntime extends EventEmitter {
 
 		const run = async () => {
 			session.busy = true;
+			// 一个 turn 一个 span：以前对外只有 turn_done（＝只有 span.end），
+			// 外部消费者没法算这一轮花了多久、也没法和 tool_use/message 对上号。
+			session.spanId = randomUUID();
+			this.#setStatus(session, SESSION_STATUS.RUNNING);
+			this.#emit(session, { type: "turn_start", spanId: session.spanId });
 			const settled = new Promise((resolve) => {
 				session.onSettled = resolve;
 			});
@@ -318,6 +380,9 @@ export class SessionRuntime extends EventEmitter {
 			} catch (error) {
 				session.onSettled = null;
 				session.busy = false;
+				this.#setStatus(session, SESSION_STATUS.FAILED, {
+					error: error instanceof Error ? error.message : String(error),
+				});
 				throw error;
 			}
 			return settled;
@@ -367,8 +432,7 @@ export class SessionRuntime extends EventEmitter {
 		if (!session.client.closed) {
 			session.client.notify("extension_ui_response", { id: requestId, confirmed });
 		}
-		this.emit("event", {
-			sessionId: session.id,
+		this.#emit(session, {
 			type: "permission_result",
 			requestId,
 			confirmed,

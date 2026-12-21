@@ -12,6 +12,8 @@
  *   POST   /sessions                { cwd, model? } → 201 { sessionId }
  *                                   { sessionId } → 200 接管磁盘上的旧会话
  *   GET    /sessions/:id/events     → SSE（text/event-stream），每条事件一行 data
+ *                                   （payload 里带 kind = {domain}.{action} 与 processed_at）
+ *   GET    /sessions/:id/state      → { status }（idle / running / completed / failed）
  *   POST   /sessions/:id/prompt     { text } → { accepted: true }
  *                                   （加 ?wait=1 则等这个 turn 结束，回 { stopReason }）
  *   POST   /sessions/:id/cancel     → { ok: true }
@@ -150,12 +152,18 @@ const server = createServer(async (req, res) => {
 		const cwd = url.searchParams.get("cwd") ?? undefined;
 		const sessions = listSessions({ cwd });
 		return json(res, 200, {
-			sessions: sessions.map((session) => ({
-				sessionId: session.sessionId,
-				cwd: session.cwd,
-				title: session.title ?? null,
-				updatedAt: session.updatedAt,
-			})),
+			sessions: sessions.map((session) => {
+				// 在跑的会话带上状态机当前值；不在这个 serve 里跑的没状态可言（null）
+				const status = runtime.sessionStatus(session.sessionId);
+				return {
+					sessionId: session.sessionId,
+					cwd: session.cwd,
+					title: session.title ?? null,
+					updatedAt: session.updatedAt,
+					running: status !== null,
+					status,
+				};
+			}),
 		});
 	}
 
@@ -242,6 +250,14 @@ const server = createServer(async (req, res) => {
 			const stored = appendSessionInfo(id, title);
 			if (!stored) return json(res, 404, { error: `找不到会话：${id}` });
 			return json(res, 200, { title: stored });
+		}
+
+		// 会话状态（idle / running / completed / failed）。SSE 里也有 session.status 事件，
+		// 这个端点给「先连上来问一句现在什么状态」的客户端用。
+		if (action === "state" && req.method === "GET") {
+			const status = runtime.sessionStatus(id);
+			if (status === null) return json(res, 404, { error: `这个会话不在本进程里跑：${id}` });
+			return json(res, 200, { sessionId: id, status });
 		}
 
 		if (action === "cancel" && req.method === "POST") {

@@ -30,9 +30,45 @@ SessionRuntime ─┤
 text_delta / thinking_delta     { text }
 tool_start                      { id, name, args }
 tool_end                        { id, name, isError, durationMs, output }
-permission_request              { raw }（扩展 UI 请求透传，权限用）
-turn_done                       { stopReason }
+permission_request              { requestId, title, message, rule }
+permission_result               { requestId, confirmed, timedOut, rule? }
+turn_start                      { spanId }
+turn_done                       { stopReason, stop_reason, spanId }
+session_status                  { status, stop_reason?, reason?, error? }
+stderr                          { text }
 ```
+
+**每条事件都带两个字段**（`bin/runtime/event-schema.js`）：
+
+| 字段 | 含义 |
+|---|---|
+| `kind` | 对外的规范名 `{domain}.{action}`（见下表）。`type` 保持原样，老消费者不用改 |
+| `processed_at` | 这次事件被 runtime 处理的时刻（ISO8601） |
+
+| 内部 `type` | 规范名 `kind` |
+|---|---|
+| `text_delta` | `agent.message` |
+| `thinking_delta` | `agent.thinking` |
+| `tool_start` | `agent.tool_use` |
+| `tool_end` | `agent.tool_result` |
+| `permission_request` | `user.tool_confirmation` |
+| `permission_result` | `user.tool_confirmation_result` |
+| `turn_start` | `span.start` |
+| `turn_done` | `span.end` |
+| `session_status` | `session.status` |
+| `stderr` | `runtime.log` |
+
+**会话状态机**（`session_status` 的 `status`）：以前只有一个内部的 `busy` 布尔，外部看不出
+一个会话是跑着还是闲着。现在有四个取值：
+
+```
+idle  ──prompt──▶  running  ──turn 结束──▶  idle（带 stop_reason）
+  │                   │
+  │                   └── 出错 ──▶ failed（还能再发 prompt）
+  └── 引擎进程退出 ──▶ completed（终态）/ failed（非 0 退出、被信号杀）
+```
+
+不合法的跳变（比如事件顺序颠倒）**不生效**但不抛错 —— 一个保守的「不改」比把会话搞挂好。
 
 ## `lyu acp`
 
@@ -64,10 +100,11 @@ lyu serve --port 8790 --host 127.0.0.1     # 默认 8790 / 127.0.0.1
 | 端点 | 说明 |
 |---|---|
 | `GET /health` | `{ ok: true }` |
-| `GET /sessions` | → `{ sessions: [{ sessionId, cwd, title, updatedAt }] }`（`?cwd=` 只看那个目录） |
+| `GET /sessions` | → `{ sessions: [{ sessionId, cwd, title, updatedAt, running, status }] }`（`?cwd=` 只看那个目录；不在本进程里跑的 `running=false` / `status=null`） |
 | `POST /sessions` `{ cwd, model? }` | → `201 { sessionId }`；给 `{ sessionId }` 则接管磁盘上的旧会话 → `200` |
 | `POST /sessions/:id/title` `{ title }` | 改名 → `{ title }`（不在跑的会话写 `session_info` 行） |
-| `GET /sessions/:id/events` | SSE，`event: <type>` + `data: <标准事件 JSON>` |
+| `GET /sessions/:id/events` | SSE，`event: <type>` + `data: <标准事件 JSON>`（payload 里带 `kind` 与 `processed_at`） |
+| `GET /sessions/:id/state` | → `{ sessionId, status }`（不给「先连上来问一句现在什么状态」的客户端读 SSE 史） |
 | `POST /sessions/:id/prompt` `{ text }` | → `202 { accepted: true }`；加 `?wait=1` 则等 turn 结束回 `{ stopReason }` |
 | `POST /sessions/:id/cancel` | 打断当前 turn |
 | `POST /sessions/:id/permission` `{ requestId, confirmed }` | 回答 SSE 里的 `permission_request`；已经答过/超时 → `409` |
