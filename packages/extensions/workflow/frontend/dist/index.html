@@ -237,12 +237,10 @@
 
         <div id="agentConfig">
           <label>Model</label>
+          <!-- 选项由后端 model:list 填（就是本机 registry 里真正可用的那些模型）；
+               这里不再写死，写死的那几个和实际配置迟早对不上。 -->
           <select id="cfgModel" onchange="updateSelectedNode()">
             <option value="">default</option>
-            <option value="gpt-6-sol">GPT-6 Sol</option>
-            <option value="gpt-5.6-luna">GPT-5.6 Luna</option>
-            <option value="deepseek-v4-pro">DeepSeek V4 Pro</option>
-            <option value="glm-5.3">GLM 5.3</option>
           </select>
           <label>System Prompt</label>
           <textarea id="cfgPrompt" oninput="updateSelectedNode()" placeholder="You are a helpful agent..."></textarea>
@@ -396,7 +394,8 @@
     const OUTPUT_PORTS = ['out', 'true', 'false', 'body', 'done'];
 
     let toolStates = {};
-    const BUILTIN_TOOLS = ['read','write','edit','bash','grep','glob','web_search','mcp'];
+    // 内置工具；MCP 服务器不写在这里 —— 由后端 tool:list 按这台机器真实的 mcp 配置填。
+    const BUILTIN_TOOLS = ['read','write','edit','bash','grep','glob','web_search'];
 
     // ─── WebSocket (with backoff) ────────────────────────
     function connectWS() {
@@ -411,6 +410,7 @@
         wsRetryDelay = 1000; // reset backoff
         log('Connected to server', 'success');
         send('tool:list');
+        send('model:list');
         send('workflow:list');
       };
       ws.onclose = () => {
@@ -446,6 +446,9 @@
         case 'workflow:list':
           updateSavedList(msg.data.saved);
           break;
+        case 'model:list':
+          renderModelOptions(msg.data?.models || []);
+          break;
         case 'workflow:loaded':
           workflowId = msg.data.id;
           workflowCreatedAt = msg.data.createdAt;
@@ -454,6 +457,7 @@
           selectedNodeId = null;
           document.getElementById('wfName').value = msg.data.name;
           document.getElementById('cfgMaxUpstream').value = msg.data.maxUpstreamLength ?? 8000;
+          document.getElementById('cfgGlobalLoops').value = msg.data.globalMaxLoops ?? 10;
           document.getElementById('finalOutput').textContent = '运行完成后显示在这里';
           render();
           log('工作流已读取', 'success');
@@ -713,6 +717,40 @@
       showConfig();
     }
 
+    // 模型下拉：按 provider 分组，value 是 `provider/id`（节点子进程里传给 --model 的就是它）。
+    function renderModelOptions(models) {
+      const sel = document.getElementById('cfgModel');
+      const node = nodes.find(n => n.id === selectedNodeId);
+      const wanted = node ? (node.config.model || '') : sel.value;
+
+      const groups = new Map();
+      for (const m of models) {
+        if (!groups.has(m.provider)) groups.set(m.provider, []);
+        groups.get(m.provider).push(m);
+      }
+      sel.innerHTML = '<option value="">default</option>';
+      for (const [provider, list] of [...groups].sort((a, b) => a[0].localeCompare(b[0]))) {
+        const g = document.createElement('optgroup');
+        g.label = provider;
+        for (const m of list) {
+          const o = document.createElement('option');
+          o.value = m.value;
+          o.textContent = m.name || m.id;
+          g.appendChild(o);
+        }
+        sel.appendChild(g);
+      }
+      // 存的值不在列表里（没拿 registry、或者手写了裸 id）也得显示出来，
+      // 否则下拉会默默变成 default，一保存就把节点的 model 改没了。
+      if (wanted && ![...sel.options].some(o => o.value === wanted)) {
+        const o = document.createElement('option');
+        o.value = wanted;
+        o.textContent = wanted;
+        sel.appendChild(o);
+      }
+      sel.value = wanted;
+    }
+
     function showConfig() {
       const panel = document.getElementById('nodeConfig');
       const n = nodes.find(n => n.id === selectedNodeId);
@@ -751,10 +789,40 @@
       `<marker id="arrow-${id}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>`
     ).join('')}</defs>`;
 
+    // 回边 = 这条边在环里。以前判的是几何条件（终点在起点左边），于是把下游节点
+    // 摆在左下方时，明明无环的正常连线也被标成回环。环是图的性质，跟摆哪儿无关，
+    // 这里按图算：DFS，指回「还在递归栈上」的节点那条边就是回边（每个简单环一条）。
+    let backEdgeCache = { sig: '', idx: new Set() };
+    function backEdgeIndexes() {
+      const sig = edges.map(e => `${e.source}>${e.target}`).join('|');
+      if (backEdgeCache.sig === sig) return backEdgeCache.idx;
+      const out = new Map();
+      edges.forEach((e, i) => {
+        if (!out.has(e.source)) out.set(e.source, []);
+        out.get(e.source).push([e.target, i]);
+      });
+      const state = new Map(); // undefined=未访问 1=在栈上 2=已收尾
+      const back = new Set();
+      const visit = (id) => {
+        state.set(id, 1);
+        for (const [to, i] of out.get(id) || []) {
+          const s = state.get(to) ?? 0;
+          if (s === 1) back.add(i);            // 指回祖先：这条边闭合了一个环
+          else if (s === 0) visit(to);
+        }
+        state.set(id, 2);
+      };
+      for (const n of nodes) if ((state.get(n.id) ?? 0) === 0) visit(n.id);
+      backEdgeCache = { sig, idx: back };
+      return back;
+    }
+
     function drawArrows() {
       const svg = document.getElementById('arrows');
       svg.innerHTML = ARROW_DEFS;
-      for (const e of edges) {
+      const backEdges = backEdgeIndexes();
+      for (let ei = 0; ei < edges.length; ei++) {
+        const e = edges[ei];
         const src = nodes.find(n => n.id === e.source);
         const tgt = nodes.find(n => n.id === e.target);
         if (!src || !tgt) continue;
@@ -764,12 +832,14 @@
         const p2 = getPortPos(tgt, 'in');
         const midX = (p1.x + p2.x) / 2;
 
-        // 回边：目标在源左边。正向的贝塞尔按左右顺序画的，回边会被拉成一条穿过节点的直线，
-        // 所以往下绕一个弧，从底部回去。
-        const isLoop = p2.x < p1.x - 10;
+        // 是不是回环：只看图（在环里），不看位置
+        const isLoop = backEdges.has(ei);
+        // 画法：目标在左边的边，正向贝塞尔会被拉成一条穿过节点的直线，绕个弧更清楚。
+        // 这只是几何，跟「有没有环」无关 —— 无环的左边连线也这么画。
+        const wraps = p2.x < p1.x - 10;
         let d;
         let yb = null;
-        if (isLoop) {
+        if (wraps) {
           // 目标在下方就往下面绕、在上方就往上面绕 —— 两条回边不会挤在同一个弧上
           yb = p2.y >= p1.y ? Math.max(p1.y, p2.y) + 90 : Math.min(p1.y, p2.y) - 90;
           d = `M${p1.x},${p1.y} C${p1.x + 70},${yb} ${p2.x - 70},${yb} ${p2.x},${p2.y}`;
@@ -917,7 +987,8 @@
         id: currentWfId(), name: document.getElementById('wfName').value.trim() || 'Untitled Workflow',
         nodes: structuredClone(nodes.map(({_status, ...node}) => node)),
         edges: structuredClone(edges.map(({_active, ...edge}) => edge)),
-        globalMaxLoops: 1,
+        // 读界面上的值。以前这里写死 1，面板里填的 10 从来没生效过 —— 回边第二轮就被掐。
+        globalMaxLoops: Math.min(Math.max(parseInt(document.getElementById('cfgGlobalLoops').value) || 10, 1), 100),
         maxUpstreamLength: Number(document.getElementById('cfgMaxUpstream').value) || 0,
         createdAt: workflowCreatedAt, updatedAt: Date.now()
       };

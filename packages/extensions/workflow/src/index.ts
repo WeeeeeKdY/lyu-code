@@ -40,6 +40,7 @@
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
+  ModelRegistry,
 } from "@earendil-works/pi-coding-agent";
 import * as http from "node:http";
 import * as fs from "node:fs";
@@ -182,6 +183,35 @@ interface WsClient {
 let server: http.Server | null = null;
 let port = CONFIGURED_PORT;
 let piRef: ExtensionAPI | null = null;
+
+/**
+ * 本会话的模型注册表。
+ *
+ * 编辑器里的模型下拉不能写死：可用模型取决于这台机器上配了什么 provider/凭据。
+ * 命令处理器每次运行都拿得到 ctx.modelRegistry，存在这里供 WS / HTTP 接口读。
+ * （同样的服务被另一个会话 adopt 时，接口由拥有服务的那个进程答，用它的表。）
+ */
+let modelRegistryRef: ModelRegistry | null = null;
+
+interface ModelOption {
+  /** 传给节点子进程 --model 的形式：provider/id */
+  value: string;
+  id: string;
+  name: string;
+  provider: string;
+}
+
+/** 当前可用（有凭据）的 chat 模型；一个都没有时退回全表，不让下拉变空。 */
+function listModels(): ModelOption[] {
+  const registry = modelRegistryRef;
+  if (!registry) return [];
+  const available = registry.getAvailable();
+  const models = available.length ? available : registry.getAll();
+  return models
+    .filter(m => !m.type || m.type === "chat")
+    .map(m => ({ value: `${m.provider}/${m.id}`, id: m.id, name: m.name, provider: String(m.provider) }))
+    .sort((a, b) => (a.provider === b.provider ? a.name.localeCompare(b.name) : a.provider.localeCompare(b.provider)));
+}
 
 const workflows = new Map<string, Workflow>();
 const runStates = new Map<string, RunState>();
@@ -335,13 +365,18 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse) {
     const stat = fs.statSync(filePath);
     if (!stat.isFile()) throw new Error("not file");
     const ext = path.extname(filePath);
-    res.writeHead(200, { "Content-Type": (MIME[ext] || "application/octet-stream") + "; charset=utf-8" });
+    // 前端 HTML 是每次从磁盘读的，但浏览器会缓存：不给 Cache-Control，改完页面在旧标签里
+  // 还是旧 JS，看起来像「改了没生效」。永远别缓存这个壳子。
+  res.writeHead(200, {
+    "Content-Type": (MIME[ext] || "application/octet-stream") + "; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
     res.end(fs.readFileSync(filePath));
   } catch {
     // SPA fallback
     try {
       const fallback = path.join(frontendDir, "index.html");
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       res.end(fs.readFileSync(fallback));
     } catch {
       res.writeHead(404);
@@ -357,6 +392,8 @@ function handleApi(req: http.IncomingMessage, res: http.ServerResponse, urlPath:
     ok([...workflows.values()].map(w => ({ id: w.id, name: w.name, nodeCount: w.nodes.length, globalMaxLoops: w.globalMaxLoops })));
   } else if (urlPath === "/api/status") {
     ok({ ok: true, workflows: workflows.size, clients: wsClients.length, pendingAsks: pendingAsks.size });
+  } else if (urlPath === "/api/models") {
+    ok({ models: listModels(), ready: modelRegistryRef !== null });
   } else if (urlPath === "/api/runs") {
     const rawLimit = Number(url.searchParams.get("limit") ?? 20);
     const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 100) : 20;
@@ -844,6 +881,12 @@ function handleWsMessage(raw: string) {
       break;
     }
 
+    // ─── 模型列表 ────────────────────────────────
+    case "model:list": {
+      broadcast("model:list", { models: listModels(), ready: modelRegistryRef !== null });
+      break;
+    }
+
     // ─── 工具管理 ────────────────────────────────
     case "tool:list": {
       const builtinTools = [
@@ -854,8 +897,21 @@ function handleWsMessage(raw: string) {
         { name: "grep", description: "Search files by pattern", type: "builtin" },
         { name: "glob", description: "Find files by glob pattern", type: "builtin" },
         { name: "web_search", description: "Search the web", type: "builtin" },
-        { name: "mcp", description: "Call MCP server tools", type: "mcp" },
       ];
+      // 这台机器上真的配了哪些 MCP 服务器就列哪些。以前这里只有一个写死的 "mcp" 标签，
+      // 用户配的 notion / blender 之类根本不在列表里 —— 「我们的 MCP 呢」。
+      const mcpConfig = defaultMcpConfig();
+      const mcpServers = mcpConfig ? readMcpServers(mcpConfig) : null;
+      for (const [name, raw] of Object.entries(mcpServers ?? {})) {
+        const description = (raw as { description?: unknown } | null)?.description;
+        builtinTools.push({
+          name,
+          description: typeof description === "string" && description
+            ? description
+            : `MCP 服务器 ${name}（${mcpConfig}）`,
+          type: "mcp",
+        });
+      }
       const customTools = [...registeredCustomTools.values()];
       broadcast("tool:list", { builtin: builtinTools, custom: customTools });
       break;
@@ -1331,6 +1387,66 @@ function findMcpAdapterPath(): string | null {
   return candidates.find(candidate => fs.existsSync(candidate)) ?? null;
 }
 
+/** 读一个 mcp 配置里的服务器。mcpServers（各家客户端的通用写法）和 servers 两种都认。 */
+function readMcpServers(file: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as {
+      mcpServers?: Record<string, unknown>;
+      servers?: Record<string, unknown>;
+    };
+    return parsed.mcpServers ?? parsed.servers ?? {};
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 节点子进程能读到的 MCP 配置文件在那里。
+ *
+ * 以前默认写死 `~/.pi/agent/mcp.json` —— 这台机器上根本没这个文件：
+ *   - pi 走 pi-mcp-adapter，它的全局配置叫 `mcp-adapter.json`；
+ *   - lux / lyu 引擎读 `<agentDir>/mcp.json`；
+ *   - 还有通用约定 `~/.config/mcp/mcp.json`、`~/.agents/mcp.json`。
+ * 写死一个不存在的路径，用户配好的 MCP（notion 之类）在节点里一律「找不到」。
+ * 所以按 pi-mcp-adapter 自己的优先级挨个试，谁存在用谁。
+ */
+function mcpConfigCandidates(): string[] {
+  const home = os.homedir();
+  const dirs = [
+    agentDirPath(),
+    path.join(home, ".pi", "agent"),
+    path.join(home, ".lux", "agent"),
+    path.join(home, ".lyu", "agent"),
+  ];
+  const candidates = [
+    ...dirs.flatMap(dir => [path.join(dir, "mcp.json"), path.join(dir, "mcp-adapter.json")]),
+    path.join(home, ".config", "mcp", "mcp.json"),
+    path.join(home, ".agents", "mcp.json"),
+    path.join(home, ".agents", "mcp", "mcp.json"),
+  ];
+  return [...new Set(candidates)];
+}
+
+/**
+ * 节点默认用哪份 MCP 配置。
+ *
+ * 先看谁是 pi-mcp-adapter 本体所在的那个 agentDir（子进程里跑的适配器就是它，
+ * 配置和适配器同一个目录才说得通），再看本会话的 agentDir，最后才是其它位置。
+ */
+function defaultMcpConfig(): string | null {
+  const adapter = findMcpAdapterPath();
+  if (adapter) {
+    // …/<agentDir>/npm/node_modules/pi-mcp-adapter/index.ts 往上三层就是 agentDir
+    const adapterAgentDir = path.resolve(adapter, "..", "..", "..", "..");
+    const own = [
+      path.join(adapterAgentDir, "mcp.json"),
+      path.join(adapterAgentDir, "mcp-adapter.json"),
+    ].find(file => fs.existsSync(file));
+    if (own) return own;
+  }
+  return mcpConfigCandidates().find(file => fs.existsSync(file)) ?? null;
+}
+
 /**
  * 节点声明的自定义工具，按类型落到真实的执行通道上。
  *
@@ -1363,30 +1479,33 @@ function resolveCustomTools(node: WorkflowNode): { extensions: string[]; mcpConf
 
   if (!wantedServers.length) return { extensions };
 
-  const configured = node.config.mcpConfig
-    ?? process.env.WORKFLOW_MCP_CONFIG
-    ?? path.join(os.homedir(), ".pi", "agent", "mcp.json");
-  const mcpConfig = configured.startsWith("~")
-    ? path.join(os.homedir(), configured.slice(1))
-    : path.resolve(configured);
-
-  let servers: Record<string, unknown>;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(mcpConfig, "utf8")) as {
-      mcpServers?: Record<string, unknown>;
-      servers?: Record<string, unknown>;
-    };
-    servers = parsed.mcpServers ?? parsed.servers ?? {};
-  } catch {
+  const explicit = node.config.mcpConfig ?? process.env.WORKFLOW_MCP_CONFIG;
+  const resolved = explicit
+    ? (explicit.startsWith("~") ? path.join(os.homedir(), explicit.slice(1)) : path.resolve(explicit))
+    : defaultMcpConfig();
+  if (!resolved) {
     throw new Error(
-      `节点 ${node.label} 要用 MCP 工具，但读不到 MCP 配置 ${mcpConfig}；先用 \`pi mcp add ${wantedServers[0]} ...\` 配置，或在节点里填 MCP 配置路径`,
+      `节点 ${node.label} 要用 MCP 工具，但没找到任何 MCP 配置（找过：${mcpConfigCandidates().join("、")}）；` +
+      `先用 \`pi mcp add ${wantedServers[0]} ...\` 配置，或在节点的「MCP 配置路径」里填一个`,
+    );
+  }
+  const mcpConfig = resolved;
+
+  const servers = readMcpServers(mcpConfig);
+  if (!servers) {
+    throw new Error(
+      `节点 ${node.label} 要用 MCP 工具，但读不到 MCP 配置 ${mcpConfig}（文件不存在或不是合法 JSON）；` +
+      `先用 \`pi mcp add ${wantedServers[0]} ...\` 配置，或在节点里填 MCP 配置路径`,
     );
   }
 
   const missing = wantedServers.filter(name => !(name in servers));
   if (missing.length) {
+    const names = Object.keys(servers);
     throw new Error(
-      `节点 ${node.label} 的 MCP 服务器不在 ${mcpConfig} 里：${missing.join(", ")}；用 \`pi mcp add ${missing[0]} ...\` 添加，或改工具的来源`,
+      `节点 ${node.label} 的 MCP 服务器不在 ${mcpConfig} 里：${missing.join(", ")}` +
+      `（这份配置里的服务器是：${names.length ? names.join(", ") : "空"}）；` +
+      `用 \`pi mcp add ${missing[0]} ...\` 添加，或把工具的来源改成上面已有的名字`,
     );
   }
 
@@ -1868,7 +1987,11 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand("workflow", {
     description: "Open workflow editor — visually compose multi-agent pipelines",
-    handler: async (args: string, _ctx: ExtensionCommandContext) => {
+    handler: async (args: string, ctx: ExtensionCommandContext) => {
+      // 模型列表要按本机的 provider/凭据动态给（以前前端写死了 4 个）。
+      // 测试里的 stub ctx 是 {}，所以只能读不能赌它存在。
+      if (ctx?.modelRegistry) modelRegistryRef = ctx.modelRegistry;
+
       if (args.trim() === "stop") {
         const owned = server !== null;
         stopServer();
@@ -1967,6 +2090,13 @@ export default function (pi: ExtensionAPI) {
         details: { url, port: actualPort },
       });
     },
+  });
+
+  // 服务默认随会话自动起（不需要用户敲一次 /workflow），而自动起那条路上没有
+  // 命令处理器里的 ctx —— 模型注册表只能靠这个钩子拿。不拿的话，从桌面
+  // 「Workflow」按钮进去，模型下拉里就只剩 default。
+  pi.on("session_start", (_event, ctx) => {
+    if (ctx?.modelRegistry) modelRegistryRef = ctx.modelRegistry;
   });
 
   console.error("[workflow] Extension loaded — /workflow to open editor");
