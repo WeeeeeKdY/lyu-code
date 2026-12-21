@@ -9,6 +9,7 @@
       "extensions/guard.ts",
       "extensions/memory.ts",
       "extensions/plannotator-auto.ts",
+      "extensions/skills-policy.ts",
       "extensions/stats.ts",
       "extensions/render-ui.ts",
       "extensions/subagent.ts",
