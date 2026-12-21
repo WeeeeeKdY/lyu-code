@@ -51,6 +51,7 @@ try {
 		launcherScriptPath,
 		ensurePaseoBrowserLauncher,
 		enablePaseoBrowserForPlannotator,
+		openInPaseoDesktop,
 	} = await import("../src/paseo-browser.ts");
 
 	const servers = [
@@ -206,6 +207,86 @@ try {
 		ok("URL 传对了", args.url === "http://localhost:59999/review");
 		ok("带上了凭据头", call?.auth === "Bearer tok");
 		ok("带上了 callerAgentId", call?.url?.includes("callerAgentId=a1") === true);
+	});
+	await check("openInPaseoDesktop：paseo 回 ok:false（browser_timeout）要算失败并重试", async () => {
+		let calls = 0;
+		const server = createServer((req, res) => {
+			let body = "";
+			req.on("data", (chunk) => (body += chunk));
+			req.on("end", () => {
+				const msg = JSON.parse(body || "{}");
+				if (msg.method === "initialize") {
+					res.writeHead(200, { "content-type": "text/event-stream", "mcp-session-id": "sess-1" });
+					res.end(`data: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { serverInfo: { name: "fake" } } })}\n\n`);
+					return;
+				}
+				if (msg.method === "notifications/initialized") {
+					res.writeHead(202).end();
+					return;
+				}
+				if (msg.method === "tools/call") {
+					calls += 1;
+					// 第一次：超时（注意：paseo 不设 isError，只给 structuredContent.ok=false）
+					const payload =
+						calls === 1
+							? { structuredContent: { ok: false, error: { code: "browser_timeout", message: "Try browser_new_tab again." } } }
+							: { structuredContent: { ok: true, result: { command: "new_tab", browserId: "b1" } } };
+					res.writeHead(200, { "content-type": "text/event-stream" });
+					res.end(`data: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "x" }], ...payload } })}\n\n`);
+					return;
+				}
+				res.writeHead(404).end();
+			});
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const address = server.address();
+		const port = typeof address === "object" && address ? address.port : 0;
+		const opened = await openInPaseoDesktop(
+			"http://127.0.0.1:18791/",
+			[{ name: "paseo", config: { url: `http://127.0.0.1:${port}/mcp/agents`, headers: { authorization: "Bearer tok" } } }],
+			{ PASEO_AGENT_ID: "a1" } as NodeJS.ProcessEnv,
+		);
+		server.close();
+		ok("重试后成功", opened === true);
+		ok("一共调了两次 browser_new_tab", calls === 2);
+	});
+
+	await check("openInPaseoDesktop：两次都 ok:false → 返回 false（不能报成功）", async () => {
+		let calls = 0;
+		const server = createServer((req, res) => {
+			let body = "";
+			req.on("data", (chunk) => (body += chunk));
+			req.on("end", () => {
+				const msg = JSON.parse(body || "{}");
+				if (msg.method === "initialize") {
+					res.writeHead(200, { "content-type": "text/event-stream" });
+					res.end(`data: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n\n`);
+					return;
+				}
+				if (msg.method === "notifications/initialized") {
+					res.writeHead(202).end();
+					return;
+				}
+				if (msg.method === "tools/call") {
+					calls += 1;
+					res.writeHead(200, { "content-type": "text/event-stream" });
+					res.end(`data: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [], structuredContent: { ok: false, error: { code: "browser_timeout" } } } })}\n\n`);
+					return;
+				}
+				res.writeHead(404).end();
+			});
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const address = server.address();
+		const port = typeof address === "object" && address ? address.port : 0;
+		const opened = await openInPaseoDesktop(
+			"http://127.0.0.1:18791/",
+			[{ name: "paseo", config: { url: `http://127.0.0.1:${port}/mcp/agents` } }],
+			{ PASEO_AGENT_ID: "a1" } as NodeJS.ProcessEnv,
+		);
+		server.close();
+		ok("返回 false", opened === false);
+		ok("重试了一次", calls === 2);
 	});
 } finally {
 	rmSync(root, { recursive: true, force: true });

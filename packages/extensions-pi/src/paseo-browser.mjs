@@ -110,8 +110,17 @@ async function openInDesktop(target) {
 		arguments: { url: target },
 	});
 	if (result && result.error) throw new Error(result.error.message ?? "browser_new_tab failed");
-	if (result && result.result && result.result.isError === true) {
-		throw new Error(`browser_new_tab: ${JSON.stringify(result.result).slice(0, 300)}`);
+	// 失败时 paseo 不设 isError，而是 structuredContent.ok === false（比如 browser_timeout）——
+	// 只看 isError 会把「没开出来」当成功，于是不重试。
+	if (result && result.result) {
+		if (result.result.isError === true) {
+			throw new Error(`browser_new_tab: ${JSON.stringify(result.result).slice(0, 300)}`);
+		}
+		if (result.result.structuredContent && result.result.structuredContent.ok === false) {
+			throw new Error(
+				`browser_new_tab: ${result.result.structuredContent.error?.message ?? "ok=false"}`,
+			);
+		}
 	}
 	return true;
 }

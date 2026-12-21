@@ -238,20 +238,39 @@ export async function openInPaseoDesktop(
 			return parse(text, response.headers.get("content-type") ?? "");
 		};
 
-		const init = (await rpc(1, "initialize", {
-			protocolVersion: MCP_PROTOCOL,
-			capabilities: {},
-			clientInfo: { name: "pi-skills-policy", version: "1.0.0" },
-		})) as { error?: { message?: string } } | undefined;
-		if (init?.error) return false;
-		await rpc(undefined, "notifications/initialized", {}).catch(() => undefined);
-		const result = (await rpc(2, "tools/call", {
-			name: "browser_new_tab",
-			arguments: { url },
-		})) as { error?: unknown; result?: { isError?: boolean } } | undefined;
-		if (result?.error) return false;
-		if (result?.result?.isError === true) return false;
-		return true;
+		/** paseo 的浏览器工具失败时不设 `isError`，而是 `structuredContent.ok === false`。
+		 *  超时那个（`browser_timeout`，retryable）就是这种 —— 只盯 isError 会把「没开出来」当成功。 */
+		const toolOk = (result: unknown): boolean => {
+			const r = (result as { result?: { isError?: boolean; structuredContent?: { ok?: boolean } } } | undefined)
+				?.result;
+			if (!r) return false;
+			if (r.isError === true) return false;
+			if (r.structuredContent && r.structuredContent.ok === false) return false;
+			return true;
+		};
+
+		// 浏览器 host 刚起、还没注册 webview 时第一次常超时（提示就写着 try again）→ 重试一次
+		for (let attempt = 1; attempt <= 2; attempt += 1) {
+			try {
+				const init = (await rpc(1, "initialize", {
+					protocolVersion: MCP_PROTOCOL,
+					capabilities: {},
+					clientInfo: { name: "pi-skills-policy", version: "1.0.0" },
+				})) as { error?: { message?: string } } | undefined;
+				if (init?.error) return false;
+				await rpc(undefined, "notifications/initialized", {}).catch(() => undefined);
+				const result = await rpc(2, "tools/call", {
+					name: "browser_new_tab",
+					arguments: { url },
+				});
+				if ((result as { error?: unknown } | undefined)?.error) return false;
+				if (toolOk(result)) return true;
+			} catch {
+				/* 这次不行 → 下面重试，最后一次还不行就返回 false */
+			}
+			if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 400));
+		}
+		return false;
 	} catch {
 		return false;
 	}
