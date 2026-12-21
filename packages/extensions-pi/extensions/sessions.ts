@@ -56,10 +56,10 @@ function clip(text: string, max: number): string {
 }
 
 
-/** 传输层（lux serve / lux acp）起的引擎：会话的锁归它写，扩展不碰。 */
+/** 传输层（lyu serve / lyu acp）起的引擎：会话的锁归它写，扩展不碰。 */
 function runtimeOwnsLock(): boolean {
 	return (
-		process.env.LUX_SESSION_LOCK_OWNER === "runtime" || process.env.LYU_SESSION_LOCK_OWNER === "runtime"
+		process.env.LYU_SESSION_LOCK_OWNER === "runtime" || process.env.LYU_SESSION_LOCK_OWNER === "runtime"
 	);
 }
 
@@ -207,7 +207,22 @@ export default function sessionsExtension(pi: any) {
 	});
 
 	// 异步信件：对方醒着的那一轮，把收件箱里的信交给它
-	pi.on("before_agent_start", async (_event: any, ctx: any) => {
+	pi.on("before_agent_start", async (event: any, ctx: any) => {
+		// 告诉模型会话原文在哪：上下文压缩后只剩摘要，但细节还在会话文件里。
+		// 让它用 rg / jq 去查，而不是全盘丢掉；也别整份 read（可能几十 MB）。
+		try {
+			const sessionFile = ctx?.sessionManager?.getSessionFile?.();
+			const options = event?.systemPromptOptions;
+			if (sessionFile && options) {
+				const hint =
+					`\n\n[session transcript] This session's raw transcript (including details dropped by compaction) is at ` +
+					`${sessionFile} — one JSON record per line. When you need an earlier detail, search it with rg / jq ` +
+					`instead of reading it whole (it can be tens of MB).`;
+				options.appendSystemPrompt = `${options.appendSystemPrompt ?? ""}${hint}`;
+			}
+		} catch {
+			/* 提示失败不该影响这一轮 */
+		}
 		try {
 			const ownId = ctx?.sessionManager?.getSessionId?.() ?? state.sessionId;
 			if (!ownId) return;
