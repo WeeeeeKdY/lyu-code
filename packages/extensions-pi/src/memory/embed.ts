@@ -1,7 +1,8 @@
 /**
- * 嵌入层：`Xenova/bge-small-zh-v1.5`，q8 onnx，512 维。
+ * 嵌入层：模型/精度/池化都是**配置项**（见 config.ts，用户改 `<agentDir>/memory.json`）。
+ * 默认是 `Xenova/bge-small-zh-v1.5`，q8 onnx，512 维。
  *
- * 实测（M4 Pro，node 24，cpu 后端）：
+ * 实测（M4 Pro，node 24，cpu 后端，默认模型）：
  *   模型体积 23MB / 缓存冷启动 120ms / 单条 query 1.5ms / 120 条入库 229ms
  *
  * 三条硬规矩：
@@ -12,9 +13,13 @@
 
 import { join } from "node:path";
 import { MEMORY_DIR } from "./store.ts";
+import { embedDisabled, loadMemoryConfig } from "./config.ts";
 
-export const MODEL_ID = process.env.PI_MEMORY_MODEL ?? "Xenova/bge-small-zh-v1.5";
-export const MODEL_DIM = 512;
+/** 当前配置的模型 id（`off` = 关掉向量，只跑关键词检索）。 */
+export function modelId(): string {
+	return loadMemoryConfig().model;
+}
+
 const CACHE_DIR = process.env.PI_MEMORY_MODEL_DIR ?? join(MEMORY_DIR, "models");
 /** 加载失败后多久再试，避免每次调用都卡在同一个错误上。 */
 const RETRY_AFTER_MS = 5 * 60_000;
@@ -26,6 +31,8 @@ let embedderPromise: Promise<Embedder | null> | null = null;
 let readyEmbedder: Embedder | null = null;
 let failedAt = 0;
 let lastError: string | undefined;
+/** 用户在配置里把模型关了（`embedModel: "off"`）。 */
+let disabled = false;
 
 /**
  * 同步就绪检查。`before_agent_start` 里必须用它而不是 await ——
@@ -35,12 +42,18 @@ export function isEmbedderReady(): boolean {
 	return readyEmbedder !== null;
 }
 
-export function embedderState(): { ready: boolean; loading: boolean; error?: string } {
+export function embedderState(): { ready: boolean; loading: boolean; disabled: boolean; error?: string } {
 	return {
 		ready: readyEmbedder !== null,
-		loading: embedderPromise !== null && readyEmbedder === null && failedAt === 0,
+		loading: embedderPromise !== null && readyEmbedder === null && failedAt === 0 && !disabled,
+		disabled,
 		error: lastError,
 	};
+}
+
+/** 用户在配置里把向量检索关了（只跑关键词）。 */
+export function isEmbedderDisabled(): boolean {
+	return disabled || embedDisabled(loadMemoryConfig());
 }
 
 /**
@@ -65,16 +78,28 @@ export function explainEmbedderError(msg: string): string {
 
 /** 嵌入器当前坏在哪；没坏返回 undefined。 */
 export function describeEmbedderProblem(): string | undefined {
+	if (isEmbedderDisabled()) {
+		return "向量检索已停用（memory.json 里 embedModel = \"off\"）—— 只跑关键词检索";
+	}
 	if (!lastError) return undefined;
 	return explainEmbedderError(lastError);
 }
 
 /** 惰性拿嵌入器。拿不到就 null（含无网络、缺依赖、模型下不来）。 */
 export async function getEmbedder(): Promise<Embedder | null> {
+	if (isEmbedderDisabled()) return null;
 	if (failedAt !== 0 && Date.now() - failedAt < RETRY_AFTER_MS) return null;
 	if (embedderPromise) return embedderPromise;
 
 	embedderPromise = (async () => {
+		const config = loadMemoryConfig();
+		// 用户把模型关了（memory.json 里 embedModel: "off"）：不是错，是选择 ——
+		// 记一句让人看懂的理由，别报成「嵌入器不可用」。
+		if (embedDisabled(config)) {
+			lastError = undefined;
+			disabled = true;
+			return null;
+		}
 		try {
 			const mod = (await import("@huggingface/transformers")) as unknown as {
 				pipeline: (task: string, model: string, opts: Record<string, unknown>) => Promise<unknown>;
@@ -83,8 +108,11 @@ export async function getEmbedder(): Promise<Embedder | null> {
 			// cacheDir 必须在 pipeline() 之前设，否则默认写到 cwd
 			mod.env.cacheDir = CACHE_DIR;
 			if (process.env.PI_MEMORY_OFFLINE === "1") mod.env.allowRemoteModels = false;
-			const pipe = (await mod.pipeline("feature-extraction", MODEL_ID, { dtype: "q8" })) as Embedder;
+			const pipe = (await mod.pipeline("feature-extraction", config.model, {
+				dtype: config.dtype,
+			})) as Embedder;
 			lastError = undefined;
+			disabled = false;
 			readyEmbedder = pipe;
 			return pipe;
 		} catch (err) {
@@ -134,7 +162,9 @@ export async function embedMany(texts: string[]): Promise<Float32Array[] | null>
 	if (!pipe) return null;
 	readyEmbedder = pipe;
 	try {
-		const res = await pipe(texts, { pooling: "cls", normalize: true });
+		// pooling 属于模型性质（bge 系用 cls，e5/MiniLM 系用 mean）——配错了语义会退化，
+		// 所以它是配置项而不是写死的 "cls"。
+		const res = await pipe(texts, { pooling: loadMemoryConfig().pooling, normalize: true });
 		const dims = res.dims;
 		const dim = dims[dims.length - 1];
 		const out: Float32Array[] = [];

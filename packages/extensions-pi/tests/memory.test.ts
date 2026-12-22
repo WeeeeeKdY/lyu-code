@@ -24,6 +24,15 @@ import {
 	resetStoreCache,
 	storeCacheInfo,
 } from "../src/memory/store.ts";
+import {
+	DEFAULT_EMBED_MODEL,
+	embedDisabled,
+	needsReembed,
+	normalizeEmbedConfig,
+	reloadMemoryConfig,
+	writeMemoryConfig,
+} from "../src/memory/config.ts";
+import { reembedNeeded, reembedStore } from "../src/memory/reembed.ts";
 import { findSuperseded } from "../src/memory/supersede.ts";import { clampText, oneLine, MAX_TEXT } from "../src/memory/types.ts";
 import { loadUsage, touchUsage } from "../src/memory/usage.ts";
 
@@ -116,18 +125,26 @@ check("同内容重复写入被 hash 去重", () => {
 	}
 });
 
-check("向量维度变了整库重置（换模型）", () => {
+check("向量维度变了：记录照写、向量不写、meta 标 staleDim（不再抹掉整库）", () => {
 	const dir = tempDir();
 	try {
 		const a = makeNote("旧模型记的", { cwd: "/tmp/p", now: 1 });
 		const b = makeNote("新模型记的", { cwd: "/tmp/p", now: 2 });
 		assert.ok(a && b);
 		appendRecord(a, vec(1, 0, 0, 0), dir);
-		appendRecord(b, new Float32Array(512).fill(0.1), dir);
+		const result = appendRecord(b, new Float32Array(512).fill(0.1), dir);
 
+		// 以前这里会把 vectors.f32 覆盖成「只有这一条」、meta 写成 count:1 ——
+		// 相当于换模型那一刻把几百条向量全抹了，而 records.jsonl 还在。
+		assert.equal(result.ok, true);
+		assert.equal(result.reason, "dim-mismatch");
 		const store = loadStore(dir);
-		assert.equal(store.dim, 512);
-		assert.equal(store.vectors.length, 512, "旧向量必须被清掉，否则余弦算出来是垃圾");
+		assert.equal(store.records.length, 2, "两条记录都要在");
+		assert.equal(store.dim, 4, "旧维度保留，等 reembed 整库重算");
+		assert.equal(store.vectors.length, 4, "旧向量没被清掉（还是 1 条 4 维）");
+		const meta = JSON.parse(readFileSync(join(dir, "meta.json"), "utf-8"));
+		assert.equal(meta.staleDim, 512, "meta 上标出新维度，提示要重建");
+		assert.equal(meta.count, 2);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -1113,6 +1130,133 @@ check("活跃集上限：maxActive=0 表示不限", () => {
 		assert.equal(result.archived, 0, "maxActive=0 就是只看时间规则");
 		assert.equal(result.kept, 4);
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------- 嵌入模型配置
+
+check("嵌入配置：默认值 / 环境变量优先 / 写错的值退回默认", () => {
+	// 全空 → 默认
+	assert.deepEqual(normalizeEmbedConfig({}, {}), {
+		model: DEFAULT_EMBED_MODEL,
+		dtype: "q8",
+		pooling: "cls",
+	});
+	// json 里的值生效
+	assert.deepEqual(normalizeEmbedConfig({ embedModel: "BAAI/bge-m3", embedDtype: "fp16", embedPooling: "mean" }, {}), {
+		model: "BAAI/bge-m3",
+		dtype: "fp16",
+		pooling: "mean",
+	});
+	// 环境变量压过 json（临时覆盖 / 测试用）
+	assert.equal(normalizeEmbedConfig({ embedModel: "x/y" }, { PI_MEMORY_MODEL: "env/model" }).model, "env/model");
+	// 拼错就退回默认，别让一个笔误把记忆搞死
+	const bad = normalizeEmbedConfig({ embedDtype: "q4", embedPooling: "max", embedModel: "   " }, {});
+	assert.equal(bad.dtype, "q8");
+	assert.equal(bad.pooling, "cls");
+	assert.equal(bad.model, DEFAULT_EMBED_MODEL);
+});
+
+check("嵌入配置：off 就是不启用向量检索", () => {
+	assert.equal(embedDisabled({ model: "off" }), true);
+	assert.equal(embedDisabled({ model: "none" }), true);
+	assert.equal(embedDisabled({ model: DEFAULT_EMBED_MODEL }), false);
+});
+
+check("要不要重建向量：换了模型才要，老库（没记模型）按默认模型算", () => {
+	assert.equal(needsReembed(undefined, { model: DEFAULT_EMBED_MODEL, dtype: "q8", pooling: "cls" }), false, "老库不该白重建");
+	assert.equal(needsReembed(DEFAULT_EMBED_MODEL, { model: DEFAULT_EMBED_MODEL, dtype: "q8", pooling: "cls" }), false);
+	assert.equal(needsReembed("旧模型/x", { model: "新模型/y", dtype: "q8", pooling: "cls" }), true);
+	// 用户把模型关了：不是要重建，是不想要向量
+	assert.equal(needsReembed("旧模型/x", { model: "off", dtype: "q8", pooling: "cls" }), false);
+});
+
+check("写配置：只改给出的字段，其余保留", () => {
+	const dir = tempDir();
+	try {
+		writeMemoryConfig({ model: "BAAI/bge-m3", dtype: "fp16", pooling: "mean" }, dir);
+		const after = writeMemoryConfig({ model: "other/model" }, dir);
+		assert.equal(after.model, "other/model");
+		assert.equal(after.dtype, "fp16", "没改的字段要留着");
+		assert.equal(after.pooling, "mean");
+		const onDisk = JSON.parse(readFileSync(join(dir, "memory.json"), "utf-8"));
+		assert.equal(onDisk.embedModel, "other/model");
+	} finally {
+		reloadMemoryConfig();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------- 重建向量
+
+/** 造一个「维度随参数变」的假嵌入器：方便验证维度换了之后整库重算。 */
+function fakeEmbedder(dim: number) {
+	const calls: string[][] = [];
+	const fn = async (texts: string[]): Promise<Float32Array[]> => {
+		calls.push(texts);
+		return texts.map((_, i) => new Float32Array(dim).fill(0.25 * (i + 1)));
+	};
+	return { fn, calls };
+}
+
+check("重建向量：按行序重算整库，meta 记上新模型与维度", async () => {
+	const dir = tempDir();
+	try {
+		appendRecord(makeNote("第一条", { cwd: "/tmp/p", now: 1 })!, vec(1, 0, 0, 0), { embedModel: "old/model" }, dir);
+		appendRecord(makeNote("第二条", { cwd: "/tmp/p", now: 2 })!, vec(0, 1, 0, 0), { embedModel: "old/model" }, dir);
+
+		const { fn, calls } = fakeEmbedder(8);
+		const result = await reembedStore(dir, { embedFn: fn, batchSize: 2 });
+		assert.equal(result.ok, true);
+		assert.equal(result.count, 2);
+		assert.equal(result.dim, 8);
+		assert.equal(calls.length, 1, "2 条一批，一次就够");
+
+		const store = loadStore(dir);
+		assert.equal(store.dim, 8, "维度换成新模型的");
+		assert.equal(store.vectors.length, 16, "2 条 × 8 维");
+		assert.deepEqual([...store.vectors.subarray(0, 2)], [0.25, 0.25], "行序要对上（第一条在第 0 位）");
+		const meta = JSON.parse(readFileSync(join(dir, "meta.json"), "utf-8"));
+		// meta 记的是「当前配置的模型」（本例是默认模型），不是 appendRecord 里塞的占位值
+		assert.equal(meta.embedModel, DEFAULT_EMBED_MODEL);
+		assert.equal(meta.dim, 8);
+		assert.ok(typeof meta.reembeddedAt === "number", "记下重建时刻");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+check("重建向量：嵌入器不可用 → 返回失败，旧向量一条不动", async () => {
+	const dir = tempDir();
+	try {
+		appendRecord(makeNote("已有的记录", { cwd: "/tmp/p", now: 1 })!, vec(1, 0, 0, 0), dir);
+		const result = await reembedStore(dir, { embedFn: async () => null });
+		assert.equal(result.ok, false);
+		assert.match(result.error ?? "", /嵌入器不可用/);
+		const store = loadStore(dir);
+		assert.equal(store.dim, 4, "旧的 4 维向量必须原样保留");
+		assert.equal(store.vectors.length, 4);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+check("重建向量：维度不一心存下来了 → 整库重算后会清掉过期标记", () => {
+	// 这里只测「什么时候需要重建」的判定（reembedNeeded 读的是配置 + meta）
+	const dir = tempDir();
+	try {
+		const a = makeNote("旧模型记的", { cwd: "/tmp/p", now: 1 });
+		const b = makeNote("新模型记的", { cwd: "/tmp/p", now: 2 });
+		assert.ok(a && b);
+		appendRecord(a, vec(1, 0, 0, 0), dir);
+		const result = appendRecord(b, new Float32Array(8).fill(0.1), dir);
+		assert.equal(result.reason, "dim-mismatch");
+		// 配置的模型还是默认的（没人换过），但 meta 上有 staleDim → 也该重建
+		reloadMemoryConfig();
+		assert.equal(reembedNeeded(dir), true, "staleDim 在，就该提示重建");
+	} finally {
+		reloadMemoryConfig();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

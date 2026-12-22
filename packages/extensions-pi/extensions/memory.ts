@@ -14,7 +14,18 @@
 import { Type } from "typebox";
 import { archiveStore, maybeArchive } from "../src/memory/archive.ts";
 import { captureFromMessages, makeNote } from "../src/memory/capture.ts";
-import { describeEmbedderProblem, embed, embedMany, isEmbedderReady, readyWithin, warmup } from "../src/memory/embed.ts";
+import {
+	describeEmbedderProblem,
+	embed,
+	embedMany,
+	isEmbedderDisabled,
+	isEmbedderReady,
+	modelId,
+	readyWithin,
+	warmup,
+} from "../src/memory/embed.ts";
+import { configPath, loadMemoryConfig, writeMemoryConfig } from "../src/memory/config.ts";
+import { reembedNeeded, reembedStore } from "../src/memory/reembed.ts";
 import { formatHitsForHuman, formatHitsForTool, formatMemoryBlock, BRIEF_LIMIT, BRIEF_MAX_BLOCK_CHARS, BRIEF_MAX_ITEM_CHARS } from "../src/memory/format.ts";
 import { keywordSearch, searchMemory, filterByIdentifiers, type Hit } from "../src/memory/search.ts";
 import { findSuperseded, supersedeThreshold } from "../src/memory/supersede.ts";
@@ -122,6 +133,8 @@ async function persist(
 		const result = appendRecord(record, vector, {
 			supersedes,
 			supersededAt: Date.now(),
+			// 记下这条向量是哪台模型编的：换模型时靠它对账，决定要不要整库重建
+			embedModel: modelId(),
 			...(match.ids.length > 0 ? { supersedeScore: match.bestScore } : {}),
 		});
 		if (result.ok && result.superseded?.length) supersededWrites += result.superseded.length;
@@ -208,6 +221,26 @@ export default function memoryExtension(pi: any) {
 				} catch (err) {
 					logError("archive", err);
 				}
+			}
+			// 换了嵌入模型（<agentDir>/memory.json 的 embedModel）→ 旧向量不可比，
+			// 得整库重算。后台跑，绝不挡会话启动；跑完再告知用户。
+			if (!DISABLED && reembedNeeded()) {
+				void (async () => {
+					try {
+						const config = loadMemoryConfig();
+						console.error(
+							`[memory] 嵌入模型变了（现在是 ${config.model}）—— 后台重建向量…`,
+						);
+						const result = await reembedStore();
+						console.error(
+							result.ok
+								? `[memory] 向量重建完成：${result.count} 条，维度 ${result.dim}（${result.model}）`
+								: `[memory] 向量没重建成功：${result.error ?? "未知原因"}`,
+						);
+					} catch (err) {
+						logError("reembed", err);
+					}
+				})();
 			}
 		} catch (err) {
 			logError("session_start", err);
@@ -486,6 +519,8 @@ export default function memoryExtension(pi: any) {
 				if (!verb || verb === "stats") {
 					const ready = isEmbedderReady();
 					const cache = storeCacheInfo();
+					const embedConfig = loadMemoryConfig();
+					const stale = reembedNeeded();
 					const problem = describeEmbedderProblem();
 					const embedderLine = ready
 						? "就绪"
@@ -500,6 +535,9 @@ export default function memoryExtension(pi: any) {
 							supersededWrites > 0 ? ` · 本次已取代 ${supersededWrites} 条` : ""
 						}`,
 						`嵌入器：${embedderLine}`,
+						`嵌入模型：${embedConfig.model}（dtype ${embedConfig.dtype} / pooling ${embedConfig.pooling}）` +
+							`${embedConfig.model === "off" ? " —— 只跑关键词检索" : ""}` +
+							`${stale ? "  ⚠ 换了模型，向量待重建（/memory reembed）" : ""}`,
 						`冷热归档：${ARCHIVE_ENABLED ? "开（7 天一次）" : "关（/memory archive 仍可手动跑）"}`,
 						`读盘缓存：命中 ${cache.hits} / 未命中 ${cache.misses}（上次读盘 ${cache.lastLoadMs}ms）`,
 					];
@@ -573,7 +611,56 @@ export default function memoryExtension(pi: any) {
 					return;
 				}
 
-				emit("用法：/memory [stats|list|search <词>|add <内容>|archive [dry]]");
+				// 换嵌入模型：改配置 + 立刻整库重建向量
+				if (verb === "model") {
+					const config = loadMemoryConfig();
+					if (!tail) {
+						emit(
+							[
+								`当前嵌入模型：${config.model}（dtype ${config.dtype} / pooling ${config.pooling}）`,
+								`配置文件：${configPath()}`,
+								`改：/memory model <hf-model-id|off>（off = 只跑关键词检索）`,
+								`或直接改上面的 JSON：{ "embedModel": "...", "embedDtype": "q8|fp16|fp32", "embedPooling": "cls|mean" }`,
+							].join("\n"),
+						);
+						return;
+					}
+					const next = tail.trim();
+					const previous = config.model;
+					writeMemoryConfig({ model: next });
+					emit(`已写入配置：embedModel = ${next}（${configPath()}）`);
+					if (next === previous) return;
+					if (next.toLowerCase() === "off") {
+						emit("向量检索已停用，只跑关键词；旧向量文件保留但不参与检索。");
+						return;
+					}
+					emit("后台重建向量中（旧向量与新技术不可比）…");
+					const result = await reembedStore();
+					emit(
+						result.ok
+							? `向量已重建：${result.count} 条，维度 ${result.dim}（${result.model}）`
+							: `向量没重建成功：${result.error ?? "未知原因"}（检索暂时退化为关键词）`,
+					);
+					return;
+				}
+
+				// 手动重建向量（换模型后没自动跑成、或者想强制重算时用）
+				if (verb === "reembed") {
+					if (isEmbedderDisabled()) {
+						emit("嵌入模型是 off（只跑关键词），没有向量可重建。");
+						return;
+					}
+					emit("重建向量中…");
+					const result = await reembedStore();
+					emit(
+						result.ok
+							? `向量已重建：${result.count} 条，维度 ${result.dim}（${result.model}）`
+							: `向量没重建成功：${result.error ?? "未知原因"}`,
+					);
+					return;
+				}
+
+				emit("用法：/memory [stats|list|search <词>|add <内容>|archive [dry]|model [id|off]|reembed]");
 			} catch (err) {
 				logError("command", err);
 				emit(`记忆命令出错：${err instanceof Error ? err.message : String(err)}`);

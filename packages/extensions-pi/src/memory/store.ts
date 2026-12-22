@@ -89,6 +89,47 @@ export interface LoadedStore {
 	dim: number;
 }
 
+/** meta.json 的内容（都是可选，老库可能只有 dim/count）。 */
+export interface StoreMeta {
+	dim?: number;
+	count?: number;
+	archivedCount?: number;
+	lastArchiveAt?: number;
+	/** 向量是哪台模型编的；空 = 老库（按默认模型算） */
+	embedModel?: string;
+	reembeddedAt?: number;
+	/** 维度不一致时记下新模型的维度（提示需要重建向量） */
+	staleDim?: number;
+	[key: string]: unknown;
+}
+
+/** 读 meta.json（读不到/写坏了返回空对象，别炸）。 */
+export function readStoreMeta(dir = MEMORY_DIR): StoreMeta {
+	try {
+		const path = memoryPaths(dir).meta;
+		if (!existsSync(path)) return {};
+		const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+			? (parsed as StoreMeta)
+			: {};
+	} catch {
+		return {};
+	}
+}
+
+/**
+ * 合并式写 meta.json（保留其它字段）。
+ *
+ * 为什么要合并：以前 appendRecord 直接 `JSON.stringify({dim, count})` 覆盖，
+ * 把 archivedCount / lastArchiveAt 这些别人写的字段顺手抹了 —— 加了 embedModel
+ * 之后这个坑会更显眼（换个模型元数据全丢），所以改成读旧值再合并。
+ */
+export function patchStoreMeta(patch: Partial<StoreMeta>, dir = MEMORY_DIR): StoreMeta {
+	const next = { ...readStoreMeta(dir), ...patch };
+	writeAtomicSync(memoryPaths(dir).meta, JSON.stringify(next));
+	return next;
+}
+
 /** 取代操作行。与记录行共用同一个文件，靠 `op` 字段区分（append-only）。 */
 interface SupersedeOp {
 	op: "supersede";
@@ -235,6 +276,8 @@ export interface AppendOptions {
 	supersedes?: string[];
 	supersededAt?: number;
 	supersedeScore?: number;
+	/** 这条向量是哪台模型编的（写进 meta.json，换模型时靠它对账） */
+	embedModel?: string;
 }
 
 export interface AppendResult {
@@ -282,14 +325,35 @@ export function appendRecord(
 				return { ok: false, reason: "duplicate" };
 			}
 
-			// 维度变了（换了模型）就整库重建向量：旧向量已经不可比
+			// 维度不一致 = 用户换了嵌入模型，而向量还没重建。
+			//
+			// 以前这里是把 vectors.f32 整个覆盖成「只有这一条」、meta 写成 count:1 ——
+			// 等于换模型的那一刻就把整个向量库（几百条）抹了，而且 records.jsonl 里
+			// 记录还在，只是再也没向量了。现在改成：**记录照写、向量不写**，
+			// 把「向量要重建」标在 meta 上，交给 reembed 去整库重算。
 			const dim = vector.length;
 			if (existing.dim !== 0 && existing.dim !== dim) {
 				appendFileSync(p.records, `${JSON.stringify(record)}\n`, { mode: 0o600 });
-				writeFileSync(p.vectors, Buffer.from(vector.buffer.slice(0)), { mode: 0o600 });
-				writeFileSync(p.meta, JSON.stringify({ dim, count: 1 }), { mode: 0o600 });
+				if (supersedes.length > 0) {
+					appendFileSync(p.records, supersedeOpLines(record.id, { ...options, supersedes }), {
+						mode: 0o600,
+					});
+				}
+				patchStoreMeta(
+					{
+						count: existing.records.length + 1,
+						staleDim: dim,
+						...(options.embedModel === undefined ? {} : { embedModel: options.embedModel }),
+					},
+					targetDir,
+				);
 				invalidateStoreCache(targetDir);
-				return { ok: true, record };
+				return {
+					ok: true,
+					record,
+					reason: "dim-mismatch",
+					...(supersedes.length > 0 ? { superseded: supersedes } : {}),
+				};
 			}
 
 			appendFileSync(p.records, `${JSON.stringify(record)}\n`, { mode: 0o600 });
@@ -300,7 +364,14 @@ export function appendRecord(
 				});
 			}
 			appendFileSync(p.vectors, Buffer.from(vector.buffer.slice(0)), { mode: 0o600 });
-			writeAtomicSync(p.meta, JSON.stringify({ dim, count: existing.records.length + 1 }));
+			patchStoreMeta(
+				{
+					dim,
+					count: existing.records.length + 1,
+					...(options.embedModel === undefined ? {} : { embedModel: options.embedModel }),
+				},
+				targetDir,
+			);
 			// 刚写完：缓存必须作废（size 一进一出可能没变，不能等 stat 发现）
 			invalidateStoreCache(targetDir);
 			return { ok: true, record, ...(supersedes.length > 0 ? { superseded: supersedes } : {}) };
