@@ -1,0 +1,10 @@
+{
+  "id": "c3-bash-count",
+  "prompt": "用 bash 数一下这个目录里有多少个 .txt 文件，只回复数字",
+  "expect": {
+    "finalMatches": "^\\s*3\\s*$",
+    "tools": [
+      "bash"
+    ]
+  }
+}

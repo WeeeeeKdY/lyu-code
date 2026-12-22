@@ -1,0 +1,7 @@
+{
+  "id": "c1-echo",
+  "prompt": "reply with exactly: ok",
+  "expect": {
+    "finalMatches": "^ok\\s*$"
+  }
+}

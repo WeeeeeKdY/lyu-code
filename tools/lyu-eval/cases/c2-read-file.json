@@ -1,0 +1,10 @@
+{
+  "id": "c2-read-file",
+  "prompt": "读 a.txt，只回复里面的数字",
+  "expect": {
+    "finalMatches": "^\\s*42\\s*$",
+    "tools": [
+      "read"
+    ]
+  }
+}

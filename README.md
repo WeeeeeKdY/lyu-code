@@ -1,13 +1,14 @@
 # Lyu
 
-> 自带引擎的 coding agent。装完只有 `lyu` 一个命令，没有 `pi`。
+<p align="center">
+  <strong>中文</strong> | <a href="README.en.md">English</a>
+</p>
 
-Lyu 不是套在别人命令行外面的壳：引擎（pi 1.5.2 的官方 dist）随包发布，版本钉死在
-`packages/agent/package.json` 的 `vendor.piCLI` 里；扩展也是包的一部分，装完就都在。
-配置走 `~/.lyu/agent` 和项目里的 `.lyu/`，不碰 `~/.pi`。
+> **自带引擎、支持标准协议接入、具备长期记忆与可视化工作流的 Coding Agent。**
+> 装完只有一个 `lyu` 命令，配置独立在 `~/.lyu/agent` 与 `.lyu/`，不碰上游 `~/.pi`。
 
 ```
-Lyu = pi 1.5.2 引擎（vendored）+ 7 个随包扩展 + 1 个启动器
+Lyu = pi 1.10.0 引擎（vendored）+ 12 个随包扩展 + Workflow 编排 + ACP / serve 传输层
 ```
 
 ## 为什么不是薄壳
@@ -15,56 +16,134 @@ Lyu = pi 1.5.2 引擎（vendored）+ 7 个随包扩展 + 1 个启动器
 早先的版本只做一件事：`import { main } from "pi"`，然后 `main(argv)`。这样有三个问题，
 每一个都会让「这是另一个产品」这句话不成立：
 
-- 用户还得先装全局 `pi`，装哪个版本由用户决定 —— 我们说的「基于 1.5.2」是假的
+- 用户还得先装全局 `pi`，装哪个版本由用户决定 —— 我们说的「基于 1.10.0」是假的
 - 上游一改 API，壳就碎；上游一升级，行为就变
-- 我们的扩展要单独 `npm install`，还要手工链到 `.pi/extensions/`
+- 我们的扩展要单独 `npm install`，还要手工链到 `~/.pi/agent/extensions/`
 
-现在把 dist 直接 vendor 进包、把扩展做成包的依赖，这三件事一起消失。
+现在把 dist 直接 vendor 进包（`scripts/vendor.mjs` 按补丁表打品牌与修复补丁）、把扩展做成包的依赖、
+把传输层（`lyu acp` / `lyu serve`）写进包，这三件事一起消失。
 
-## 安装
+---
 
-目前只能从源码装（npm 还没发，见文末「已知限制」）：
+## 核心特性
+
+- **独立 Vendored 引擎**：内置完整 `pi 1.10.0` 官方引擎与全套随包扩展，版本锁定、零外部全局依赖。
+- **统一协议适配层（`lyu acp` + `lyu serve`）**：
+  - 支持 **ACP（Agent Client Protocol）**（stdio JSON-RPC & HTTP/WebSocket `/acp`），可直接接入 Zed 及任意支持 ACP 的第三方 UI / IDE；
+  - 支持 **`lyu serve`** 常驻服务模式（配合 `serve.json` 自动发现），支持 `session/list`、`load`、`resume`、`set_title`、`delete` 与异步信件。
+- **跨 Session 协作与并发安全**：内置 `list_sessions` / `read_session` / `ask_session` 跨会话联动工具，配合**会话级单写者锁**，杜绝多端并发写冲突。
+- **本地混合 RAG 长期记忆**：零外部数据库、零 Observer LLM 费用；基于 `records.jsonl + vectors.f32`、本地 ONNX 模型（默认 `bge-small-zh-v1.5`，**嵌入模型/精度/池化可配置**：改 `<agentDir>/memory.json` 即可，换模型自动重建向量）+ 纯 JS **BM25 + RRF** 双路混合检索，支持结论取代（`supersede`）、**冷热归档 + 活跃集上限**（`maxActive` 兜底，默认 2000 条）与**读盘缓存**（按文件签名失效），并以尾插 `message` 注入保护 KV Prefix Cache。
+- **可视化 Workflow 编排引擎**：支持模板化多节点流水线、**Agent 之间回边协商**（带 `globalMaxLoops` 死循环熔断）、并发限流排队、节点实时状态透出与轻量人工介入（HITL）。
+- **权限与安全沙箱**：内置审批桥（可穿透到 ACP / HTTP 客户端）、写作用域白名单与会话级授权 `allow_always`。
+- **工程可靠性加固**：支持流式 OpenUI 渲染（`render_ui`）、Session Trace 追踪，以及 **Token 兜底估算器**（防止第三方 Relay 返回 `0 usage` 导致自动压缩静默失效）。
+
+---
+
+## 整体架构
+
+```text
+                    ┌── TUI ───────────────▶ lyu (交互终端)
+                    ├── stdio JSON-RPC ────▶ lyu acp (Zed / ACP 客户端)
+                    └── HTTP / SSE / WS ───▶ lyu serve (/acp + serve.json)
+                                   │
+                                   ▼
+                 ┌──────────────────────────────────┐
+                 │  Lyu Engine (Vendored pi 1.10.0) │
+                 │  Agent Loop · 单写者锁 · Trace   │
+                 └─────────────────┬────────────────┘
+                                   │
+        ┌──────────────┬───────────┴──────────┬──────────────┐
+        ▼              ▼                      ▼              ▼
+  Memory 系统     Workflow 引擎          权限沙箱 & 审批   跨 Session 协作
+ (BM25+向量RRF    (支持回边+并发队列      (白名单 + 审批桥   (list/read/ask
+  +冷热归档)       +globalMaxLoops)       +allow_always)    _session)
+```
+
+### 目录结构
+
+```
+lyu-code/
+├── packages/
+│   ├── agent/                  # 引擎包：lyu-code
+│   │   ├── bin/lyu.js          # 启动器：注册扩展包 → 交给 dist/bundle/cli.js
+│   │   ├── bin/lyu-acp.js      # ACP 传输层（stdio JSON-RPC，以及 /acp）
+│   │   ├── bin/lyu-serve.js    # HTTP / SSE 常驻服务（+ ACP over HTTP/WS）
+│   │   ├── bin/lyu-init.js     # lyu-init：交互向导（models.json + 选装扩展 + AGENTS.md）
+│   │   ├── bin/runtime/        # SessionRuntime（单写者队列 + 标准事件流）、会话锁与存储
+│   │   ├── dist/               # vendored 的 pi 1.10.0 dist（约 22M，随包发布）
+│   │   ├── scripts/vendor.mjs  # 拉 dist + 按补丁表打补丁（品牌、修复）
+│   │   └── docs/               # 引擎文档（随包发）
+│   ├── extensions-pi/          # 扩展包：@lyu/extensions（12 个扩展 + src + tests）
+│   └── extensions/
+│       ├── workflow/           # 可视化 Workflow 编排（服务 + 手写单文件前端）
+│       └── wf-agent-guard/     # workflow 节点子进程里的工具守卫
+├── tools/lyu-eval/             # trace 查看 / 对比 + 评测脚本（零依赖）
+├── docs/                       # 传输层与设计文档
+├── install.sh
+└── package.json                # 入口壳：scripts 转发到 packages/agent
+```
+
+没有 workspace、也没有根 `node_modules`：两个包各自 `npm install` 互不干涉（原因见下）。
+根 `package.json` 只转发 `npm run lyu` / `init` / `vendor` / `setup`。
+
+### 为什么是两个包
+
+引擎运行时依赖 `@earendil-works/pi-agent-core`、`pi-ai`、`pi-tui`、`typebox`，而扩展侧被要求把这几个
+写成 `peerDependencies: "*"`（引擎的扩展加载器看到 `dependencies` 里有它们会警告：装出重复副本会绕过
+加载器、产生两份运行时模块）。一个 `package.json` 同时扮这两个角色必然冲突，所以拆开。
+
+拆开不会造成双实例：引擎在扩展加载器里用 jiti alias 把那 4 个包和 `typebox` 全部指向自己的实例，
+扩展包里就算有副本也轮不到加载。
+
+### 品牌只有一个来源
+
+`piConfig.name` 是 `"lyu"`，命令名、终端标题、横幅、配置目录全从它派生。`bin` 里没有 `pi`，
+装完也不会有 `pi` 命令。横幅那行不是 `APP_NAME` 拼的（上游写死了 `P`+`i`），所以 `vendor.mjs`
+用补丁表把它改成从 `APP_NAME` 派生：
+
+- `APP_NAME = "pi"` 时结果与上游逐字节一致，`"lyu"` 时是 `Lyu` —— **没有硬编品牌名**
+- 补丁命中 0 次就**中止**，不静默放过；打完对每个改过的文件跑 `node --check`
+- 每个补丁带 `only:` 限定目标文件（不限定的话，注 import 会命中几十个文件，其中本来就
+  import 了 `APP_NAME` 的会直接变重复声明）
+
+---
+
+## 快速开始
+
+### 1. 安装（源码安装）
 
 ```bash
 git clone https://github.com/WeeeeeKdY/lyu-code.git
 cd lyu-code/packages/agent
 
 npm install
-npm install -g .        # 或者 npm link，看你习惯
+npm install -g .        # 或 npm link
 ```
 
-验证装对了：
+验证安装：
 
 ```bash
-lyu --version                       # 0.2.0
-ls "$(npm root -g)/lyu-code/bin"    # 只有 lyu.js lyu-init.js extensions-package.js，没有 pi
+lyu --version
 ```
 
-（不用去数全局 `bin/` 里有没有 `pi` —— 你自己可能还装着上游 pi，那是另一回事；
-关键是 lyu 这个包自身不提供 `pi` 命令。）
+### 2. 配置模型
 
-## 第一次跑：先接一个模型
+最简单的方式是运行交互式向导：接一个模型端点写 `models.json`，**选装扩展**（记忆 / 守卫 / 统计 / skill 开关…）写进 `settings.json`，再建 `AGENTS.md`：
 
 ```bash
-lyu                     # 起 TUI
+lyu-init
 ```
 
-TUI 里 `/login` 走 OAuth，或者用环境变量：
+扩展默认只勾「装了就工作」的 7 个；magpie / codegraph / render-ui / plannotator-auto / trace-recorder 要另装东西才成立，默认不选。想改随时重跑 `lyu-init`，或直接改 `~/.lyu/agent/settings.json` 里那条 `packages`（`extensions` 数组就是加载清单）。
+
+或通过环境变量 / TUI 内 `/login` 登录：
 
 ```bash
 OPENAI_API_KEY=sk-... lyu
 ANTHROPIC_API_KEY=... lyu
 ```
 
-不想手写配置就跑向导（选个预设写 `models.json`，**选装扩展**写进 `settings.json`，再建 `AGENTS.md`）：
-
-```bash
-lyu-init
-```
-
-扩展默认只勾「装了就工作」的那几个；magpie / codegraph / render-ui / plannotator-auto / trace-recorder 要另装东西才成立，默认不选。想改随时重跑 `lyu-init`，或直接改 `~/.lyu/agent/settings.json` 里那条 `packages`。
-
-要接 Ollama / vLLM / 任何 OpenAI 兼容端点，也可以直接写 `~/.lyu/agent/models.json`：
+如需接入 Ollama / vLLM / 任意 OpenAI 或 Anthropic 兼容端点，直接编辑 `~/.lyu/agent/models.json`（`apiKey` 支持 `$VAR` / `${VAR}` 插值与 `!command` 动态执行）：
 
 ```json
 {
@@ -80,203 +159,221 @@ lyu-init
 }
 ```
 
-`apiKey` 支持 `$VAR` / `${VAR}` 插值、字面值、`!command`（请求时执行）。
+---
 
+## 常用命令
+
+### 终端交互与脚本模式
 ```bash
-lyu --list-models        # 看当前能用的模型
-lyu --model sonnet       # 指定模型（支持模糊匹配、provider/id、:thinking 后缀）
-```
-
-## 配置放在哪
-
-用户级（`~/.lyu/agent`，可用 `LYU_CODING_AGENT_DIR` 改）：
-
-| 文件 | 作用 |
-|---|---|
-| `settings.json` | 偏好设置、资源路径、要加载的包（`lyu` 启动时会把扩展包注册到这里） |
-| `models.json` | 兼容端点、模型、模型覆盖 |
-| `auth.json` | 登录凭据（`/login` 写的） |
-| `mcp.json` | 全局 MCP server |
-| `keybindings.json` | 键位 |
-| `AGENTS.md` | 跨项目生效的指令 |
-| `extensions/` `skills/` `prompts/` `themes/` | 用户级扩展、技能、提示模板、主题 |
-
-项目级（`.<工作目录>/.lyu`，属于项目本地文件，要项目被信任后才加载 —— 首次会让你确认，或 `--approve`）：
-
-| 文件 | 作用 |
-|---|---|
-| `settings.json` | 项目级设置与资源路径 |
-| `mcp.json` | 项目 MCP server |
-| `SYSTEM.md` / `APPEND_SYSTEM.md` | 替换 / 追加 system prompt |
-| `extensions/` `skills/` `prompts/` `themes/` | 项目级资源 |
-
-项目根目录的 `AGENTS.md` / `CLAUDE.md` 也会被读（`--no-context-files` 关掉）。
-
-## 用起来
-
-```bash
-lyu                          # 交互 TUI
-lyu "看看这个项目的架构"       # 带 prompt 起 TUI
-lyu -p "只回答 ok"            # headless，跑完就退（脚本里用这个）
+lyu                          # 启动交互 TUI
+lyu "看看这个项目的架构"       # 带初始 prompt 启动 TUI
+lyu -p "只回答 ok"            # Headless 模式（跑完即退，适合脚本调用）
 lyu -c                       # 继续当前目录最近的会话
-lyu -r                       # 挑一个会话继续
-lyu --mode json -p "..."     # 结构化输出
+lyu -r                       # 选择历史会话继续
+lyu --list-models            # 查看可用模型列表
+lyu --model sonnet           # 指定模型（支持模糊匹配、provider/id、:thinking 后缀）
 ```
 
-常用入口都能 `--help`：`lyu --help`、`lyu auth --help`、`lyu mcp --help`。
+### 协议适配与服务模式
+```bash
+lyu acp                      # 以 ACP (stdio JSON-RPC) 模式运行，供 Zed 等客户端接入
+lyu serve                    # 启动本地 HTTP / SSE / WebSocket (/acp) 常驻服务
+```
 
-## 自带什么
+---
 
-### 工具
+## 随包扩展
 
-引擎的 8 个内置工具：`bash` `read` `edit` `write` `grep` `find` `glob` `ls`。
+引擎只提供 agent loop 与工具协议；**产品能力都在随包扩展里**（`packages/extensions-pi/`，装完就有）：
 
-扩展再加 3 个：
-
-| 工具 | 干什么 |
-|---|---|
-| `todo` | 把计划显式写出来，每轮都能看到自己的进度（只活在本会话） |
-| `remember` | 显式记一条记忆，跨会话可检索 |
-| `spawn_subagent` | 把独立任务丢给另一个 lyu 进程，只收结论，过程不占当前上下文（最多嵌 2 层） |
-
-### 扩展
-
-7 个扩展随包安装、启动自动加载，不用单独装。每个都能关：
-
-| 扩展 | 干什么 | 关掉的开关 |
+| 扩展 | 做什么 | 命令 / 工具 |
 |---|---|---|
-| `guard` | 危险命令/敏感路径门禁 + 审计日志 | `PI_GUARD_MODE=off` |
-| `memory` | 会话结束落一条记忆 + 按需检索注入 | `PI_MEMORY_MODE=off` |
-| `stats` | 成本与用量：状态栏 + `/stats` + 当日合计 | 无（不影响正确性） |
-| `codegraph` | 搜索/编辑后自动补代码图谱上下文 | `PI_CODEGRAPH_DISABLED=1` |
-| `subagent` | `spawn_subagent` 工具 | 无专门开关（可用 `--exclude-tools spawn_subagent`） |
-| `todo` | `todo` 工具 | 无专门开关 |
-| `plannotator-auto` | 本轮长提案自动丢进 Plannotator 浏览器批注 | `PI_PLANNOTATOR_AUTO_DISABLED=1` |
+| `guard` | 危险操作门禁 + 审计 + 写作用域 + 重复调用检测 | `/guard` |
+| `memory` | 本地长期记忆：向量 + BM25 混合检索，跨会话注入 | `/memory`、`remember`、`recall` |
+| `sessions` | 跨会话协作：列会话 / 读历史 / 互发消息 | `/sessions`、`list_sessions`、`read_session`、`ask_session`、`send_session_message` |
+| `subagent` | 把独立任务外包给另一个引擎进程，只回收结论 | `/subagent`、`spawn_subagent` |
+| `skills-policy` | 按项目 / 全局开关 skill（可视面板） | `/skills` |
+| `stats` | 成本与用量统计 + 日预算提醒 | `/stats` |
+| `todo` | 让 agent 把计划写出来，每轮看得到进度 | `todo` |
+| `trace-recorder` | 一个 session 一条 trace，可上传 | `/trace` |
+| `render-ui` | 把「界面」当一等输出（OpenUI Lang → 前端渲染） | `render_ui` |
+| `plannotator-auto` | 本轮方案自动推给批注 UI | — |
+| `codegraph` | 自动喂代码图上下文 | — |
+| `magpie` | 把本机 magpie 网关上的模型注册给引擎 | `magpie` |
 
-全局关掉所有扩展：`--no-extensions`（显式 `-e` 仍生效）。
+每个扩展的命令、配置文件和环境变量（`guard.json` / `memory.json` / `skills.json` …）见
+**[`packages/extensions-pi/README.md`](packages/extensions-pi/README.md)**。
 
-几条设计取舍值得知道，因为它们决定了你会不会觉得它烦：
+### Workflow 编排（`packages/extensions/workflow/`）
 
-- **`guard` 默认 `ask`**：交互模式下弹确认，headless（`-p`、workflow 节点）直接拒绝。
-  想先观察不拦，用 `audit`（只记日志）；想全放行用 `off`。
-  **门禁自己出 bug 一律放行**（fail-open），要反过来设 `PI_GUARD_FAIL=closed`。
-  豁免写 `~/.lyu/agent/guard.json` 的 `{ "allow": ["rule-id"] }`，审计落 `guard-audit.jsonl`。
-- **`memory` 不改 system prompt**，而是往对话尾部追加一条消息。system prompt 一变，
-  KV 缓存前缀全失效，每轮多花一次完整 prefill 的钱。检索用本地 embedding
-  （默认 `Xenova/bge-small-zh-v1.5`，约 24M，首次下到 `~/.lyu/agent/memory/models/`），
-  2000 条以内暴力余弦就够快，不引入向量库。
-  **嵌入模型可配置**：改 `~/.lyu/agent/memory.json` 的
-  `{ "embedModel": "...", "embedDtype": "q8", "embedPooling": "cls" }` 就行
-  （`"off"` = 不加载模型，只跑关键词检索）；换模型会在下次会话开始时后台整库重建向量
-  （维度变了旧向量不可比），也可以 `/memory model <id|off>`、`/memory reembed` 手动来。
-  嵌入器坏了不会静默：`/memory` 里能看到原因，`PI_MEMORY_DEBUG=1` 还会在 stderr 说一声。
-- **`stats` 只提醒不熔断**。超 `PI_DAILY_BUDGET` 时提醒一次，不会把你正在干的事掐断。
-- **所有扩展的 hook 都 fail-open**：外部二进制不在、超时、返回畸形数据，结果都是「这轮少点料」，
-  不是「这轮失败」。
+```bash
+# 在会话里
+/workflow                    # 打开可视化编排器（默认 http://127.0.0.1:18789）
+```
 
-### slash 命令
+- 画布上把 **Input / Agent / If / For / Output** 连成流水线；支持**回边**（agent 之间来回协商，
+  `globalMaxLoops` 兜死循环）、并发队列与节点级实时输出
+- 每个 Agent 节点是一个**独立子进程**（`--print --no-session --no-extensions`，只带工具守卫
+  `wf-agent-guard`），结果可复现
+- 节点可配：`model` / **`fallbackModels`（主模型失败按序换下一个重跑）** / `systemPrompt` /
+  `tools`（白名单）/ `disabledTools`（黑名单）/ `extensions` / `mcpConfig` /
+  `allowSubagent` + `subagentModel`
+- 人工介入（HITL）：节点里的 `ask_user` 工具把问题抛回页面（`/api/ask`），人答完继续跑
+- 端口：`LYU_WORKFLOW_PORT`（或 `WORKFLOW_PORT`），服务发现写在 `<agentDir>/workflow-server.json`；
+  模型下拉走 `/api/models`（按本机凭据动态给）
 
-引擎自带：`/login` `/model` `/settings` `/reload` `/compact` 等（`/help` 看全）。
+---
 
-扩展加的：`/guard` `/memory` `/stats` `/subagent` `/codegraph` `/annotate-last` `/plannotator-auto`。
+## Trace 与评测
+
+每跑完一个会话都会留一条 **trace** 在 `<agentDir>/traces/<YYYY-MM-DD>/<sessionId>/`：
+
+| 文件 | 内容 |
+|---|---|
+| `session.jsonl` | 会话文件原样副本（含工具参数与输出） |
+| `trace.json` | manifest + 步骤索引：`usage`、`modelMs`/`toolMs`/`wallMs`、`byTool`、`steps[]`（`kind`/`at`/`durationMs`/`tool`/`isError`/`stopReason`/`chars`） |
+
+### 查看：本地 trace 服务（`tools/lyu-eval/`，无依赖）
+
+```bash
+node tools/lyu-eval/trace-server.mjs --port 4173 --token <token>
+```
+
+- 浏览器开 `http://127.0.0.1:4173/?token=<token>`（token 带一次会记进 localStorage，之后不用再贴）
+- 页面：左侧 trace 列表（5 秒轮询，新 trace 落盘即出现在列表里）+ 右侧时间线（assistant / tool / result，每步耗时与字符数，可展开）
+- 顶部「对比 A/B」：两条 trace 按步对齐，第一处分叉（kind/tool 不同或一侧报错）标红
+- 接口：`GET /api/traces`、`GET /api/traces/:id`、`POST /trace`（上传）、`GET /api/health`
+- 鉴权：直连 loopback 免 token；经反代 / `tailscale serve` 过来的请求要 `?token=` 或 `Authorization: Bearer`（`--allow-tailnet` 可认 Tailscale 身份）
+
+外网访问（私有，不用买域名）：
+
+```bash
+tailscale serve --bg 4173        # → https://<host>.<tailnet>.ts.net/?token=<token>
+```
+
+自动上传（可选）：
+
+```bash
+export LYU_TRACE_ENDPOINT=http://127.0.0.1:4173/trace
+export LYU_TRACE_TOKEN=<token>
+```
+
+会话里 `/trace upload` 可手动补发；不设 endpoint 就只落本地。
+
+### 静态报告与评测
+
+```bash
+node tools/lyu-eval/trace-view.mjs --root ~/.lyu/agent/traces --out trace-report.html
+node tools/lyu-eval/run.mjs                              # 跑 cases/*.json（--model 对比模型）
+```
+
+细节见 `tools/lyu-eval/README.md`。
+
+---
+
+## 配置目录结构
+
+### 用户级（`~/.lyu/agent`，可通过 `LYU_CODING_AGENT_DIR` 覆盖）
+
+| 文件 / 目录 | 说明 |
+|---|---|
+| `settings.json` | 偏好设置、资源路径与随包扩展注册 |
+| `models.json` | 自定义 Provider、兼容端点与模型覆盖 |
+| `auth.json` | `/login` 生成的 OAuth 登录凭据 |
+| `mcp.json` | 全局 MCP Server 配置 |
+| `keybindings.json` | 终端快捷键自定义 |
+| `AGENTS.md` | 跨项目生效的全局指令 |
+| `memory/` | 本地长期记忆库（`records.jsonl`、`vectors.f32`、`archive.jsonl`、`meta.json`） |
+| `memory.json` | **记忆嵌入模型配置**（`embedModel` / `embedDtype` / `embedPooling`；`"off"` = 只跑关键词） |
+| `guard.json` | 门禁配置（`allow` 豁免规则、`allowWrite` 写白名单、`repeatLimit` 重复调用检测阈值） |
+| `skills.json` | 全局禁用的 skill（`disabled[]`；与 `<cwd>/.lyu/skills.json` 取并集） |
+| `stats.json` | 成本用量统计（按天落盘，`/stats` 读它） |
+| `traces/` | Session trace（`<日期>/<sessionId>/{session.jsonl,trace.json}`） |
+| `guard-audit.jsonl` | 门禁审计日志 |
+| `workflow-server.json` | Workflow 服务的端口/地址指针 |
+| `serve.json` | `lyu serve` 运行时写入的服务发现指针 |
+| `extensions/` `skills/` `prompts/` `themes/` | 用户级扩展、技能、提示模板与主题 |
+
+### 项目级（`<工作目录>/.lyu`，首次加载需信任或加 `--approve`）
+
+| 文件 / 目录 | 说明 |
+|---|---|
+| `settings.json` / `mcp.json` | 项目级设置与 MCP Server |
+| `SYSTEM.md` / `APPEND_SYSTEM.md` | 替换或追加 System Prompt |
+| `extensions/` `skills/` `prompts/` `themes/` | 项目级自定义资源 |
+
+> 项目根目录的 `AGENTS.md` / `CLAUDE.md` 也会自动加载（可用 `--no-context-files` 关闭）。
+
+---
 
 ## 环境变量
 
-| 变量 | 作用 |
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `LYU_CODING_AGENT_DIR` | `~/.lyu/agent` | 配置目录（`PI_CODING_AGENT_DIR` 也认） |
+| `PI_GUARD_MODE` | `ask` | 门禁模式：`off` / `audit` / `ask` / `strict` |
+| `PI_GUARD_FAIL` | 放行 | `closed` = 门禁自身出错时改为拒 |
+| `PI_GUARD_WRITE_SCOPE` | `any` | `cwd` = 写只允许落在会话目录 + `allowWrite` |
+| `PI_MEMORY_MODE` | — | `off` 关掉整个记忆扩展（子代理会带） |
+| `PI_MEMORY_INJECT` | `brief` | 注入档位 `brief` / `full` / `off` |
+| `PI_MEMORY_MODEL` | `Xenova/bge-small-zh-v1.5` | 嵌入模型（覆盖 `memory.json`） |
+| `PI_MEMORY_MODEL_DTYPE` / `_POOLING` | `q8` / `cls` | onnx 精度 / 池化方式 |
+| `PI_MEMORY_ARCHIVE` | 开 | `0` = 关掉自动冷热归档 |
+| `PI_MEMORY_OFFLINE` | — | `1` = 禁联网下载模型 |
+| `LYU_TRACE_ENDPOINT` / `LYU_TRACE_TOKEN` | — | 设了就把 trace 自动上传到 trace 服务 |
+| `LYU_WORKFLOW_PORT` | `18789` | Workflow 服务端口 |
+| `PI_DAILY_BUDGET` | — | 当日花费（美元）超了提醒一次（只提醒，不熔断） |
+| `PI_SUBAGENT_DEPTH` | `2` | 子代理最大嵌套层数 |
+| `LYU_SERVE_PORT` / `LYU_SERVE_HOST` | `8790` / `127.0.0.1` | `lyu serve` 监听地址 |
+
+（扩展相关的完整清单见 [`packages/extensions-pi/README.md`](packages/extensions-pi/README.md)；
+引擎层的见 `packages/agent/docs/environment-variables.md`。）
+
+---
+
+## 开发与测试
+
+```bash
+# 引擎层（vendored pi + acp / serve 传输层）
+cd packages/agent && npm test
+
+# 随包扩展（单测，不碰引擎、不拉模型）
+cd packages/extensions-pi && for f in tests/*.test.ts; do bun "$f"; done
+
+# Workflow 编排（e2e，假 agent，不需要真模型）
+cd packages/extensions/workflow && npx tsc -p tsconfig.json && npm test
+```
+
+- `packages/agent` 的引擎是 **vendored**（`scripts/vendor.mjs` 按补丁表从上游发行版生成
+  `dist/`）—— **不要直接改 `packages/agent/dist`**，会被 vendor 覆盖；要改就加补丁条目。
+- 改完跑一次 `npm run brand-check`（检查有没有漏掉的品牌替换）。
+- 前后端改动要分别编译：`extensions/workflow` 的 `frontend/dist/index.html` 是手写单文件，
+  `src/` 用 `tsc -p tsconfig.json` 编到 `dist/`。
+
+---
+
+## 文档
+
+| 文档 | 内容 |
 |---|---|
-| `LYU_CODING_AGENT_DIR` | 换掉 `~/.lyu/agent` |
-| `PI_GUARD_MODE` | `off` / `audit` / `ask`(默认) / `strict` |
-| `PI_GUARD_FAIL` | `closed` = 门禁自身出错时也拦（默认放行） |
-| `PI_GUARD_AUDIT` | `0` = 不写审计日志 |
-| `PI_MEMORY_MODE` | `off` = 关记忆 |
-| `PI_MEMORY_OFFLINE` | `1` = 不下载模型（只用本地缓存） |
-| `PI_MEMORY_MODEL` / `PI_MEMORY_MODEL_DIR` | 换 embedding 模型 / 缓存目录（模型也能写在 `~/.lyu/agent/memory.json`：`embedModel` / `embedDtype` / `embedPooling`） |
-| `PI_MEMORY_MODEL_DTYPE` / `PI_MEMORY_MODEL_POOLING` | onnx 精度（`q8`/`fp16`/`fp32`）与池化（`cls`/`mean`） |
-| `PI_MEMORY_ARCHIVE` | `0` = 关掉自动冷热归档 |
-| `PI_MEMORY_DEBUG` | `1` = 嵌入器出问题时打到 stderr |
-| `PI_DAILY_BUDGET` | 当日花费提醒阈值（美元） |
-| `PI_SUBAGENT_DEPTH` / `PI_SUBAGENT_BIN` | 子代理层数（自增，用户一般别碰）/ 换 lyu 可执行文件 |
-| `PI_CODEGRAPH_DISABLED` / `PI_CODEGRAPH_CONFIG` | 关代码图谱 / 指定配置 |
-| `PI_GITNEXUS_BIN` / `PI_CBM_BIN` | 指定 `gitnexus` / codebase-memory 可执行文件 |
-| `PI_PLANNOTATOR_AUTO_DISABLED` / `PI_PLANNOTATOR_BIN` | 关自动批注 / 指定 plannotator 可执行文件 |
+| [`docs/lyu-acp-and-serve.md`](docs/lyu-acp-and-serve.md) | ACP / `lyu serve` 传输层、事件 schema 与会话状态机 |
+| [`packages/extensions-pi/README.md`](packages/extensions-pi/README.md) | 12 个随包扩展的命令、配置、环境变量 |
+| [`packages/agent/docs/`](packages/agent/docs/) | 引擎本身（vendored pi）的文档 |
+| [`tools/lyu-eval/README.md`](tools/lyu-eval/README.md) | trace 服务与评测工具 |
+| [`docs/lyu-product-overview.md`](docs/lyu-product-overview.md) | 产品总览与设计取舍 |
+| [`docs/lyu-migration-handoff.md`](docs/lyu-migration-handoff.md) | 迁移交接说明（改引擎补丁前先看） |
 
-`PI_*` 是历史命名（引擎和扩展一开始都叫 pi），为了不让已有的脚本和配置失效就留着了。
-
-## 架构
-
-```
-lyu-code/
-├── packages/
-│   ├── agent/                  # 引擎包：lyu-code
-│   │   ├── bin/lyu.js          # 启动器：注册扩展包 → 交给 dist/bundle/cli.js
-│   │   ├── bin/lyu-init.js     # lyu-init：交互向导，写 models.json + AGENTS.md
-│   │   ├── dist/               # vendored 的 pi 1.5.2 dist（21M，随包发布）
-│   │   ├── scripts/vendor.mjs  # 拉 dist + 打品牌补丁
-│   │   └── docs/               # 引擎文档（随包发，README 里的链接都指这里）
-│   └── extensions-pi/          # 扩展包：@lyu/extensions
-│       ├── extensions/*.ts     # 7 个扩展
-│       └── src/                # 它们的实现
-├── docs/lyu-migration-handoff.md   # 移植进度与踩过的坑（改引擎前先看）
-└── package.json                # 只是一个入口壳：scripts 转发到 packages/agent
-```
-
-没有 workspace、也没有根 `node_modules`：两个包各自 `npm install`，互不干涉（原因见下方「为什么是两个包」）。
-根 `package.json` 只提供 `npm run lyu` / `npm run init` / `npm run vendor` 三个转发脚本。
-
-### 为什么是两个包
-
-引擎运行时依赖 `@earendil-works/pi-agent-core`、`pi-ai`、`pi-tui`、`typebox`，而扩展侧被要求把这几个
-写成 `peerDependencies: "*"`（引擎的扩展加载器看到 `dependencies` 里有它们会警告：装出重复副本会绕过
-加载器、产生两份运行时模块）。一个 `package.json` 同时扮这两个角色必然冲突，所以拆开。
-
-拆开不会造成双实例：引擎在 `core/extensions/loader.ts` 里用 jiti alias 把那 4 个包和 `typebox`
-全部指向自己的实例，扩展包里就算有副本也轮不到加载。
-
-### 品牌只有一个来源
-
-`piConfig.name` 是 `"lyu"`，命令名、终端标题、横幅、配置目录全从它派生。`bin` 里没有 `pi`，
-装完也不会有 `pi` 命令。横幅那行不是 `APP_NAME` 拼的（走的是 `pi-logo.ts` 的 `piWordmark()`，
-里面写死了 `P`+`i`），所以 `vendor.mjs` 用一个补丁表把它改成从 `APP_NAME` 派生：
-
-- `APP_NAME = "pi"` 时结果与上游逐字节一致，`"lyu"` 时是 `Lyu` —— **没有硬编品牌名**
-- 补丁命中 0 次就**中止**，不静默放过；打完对每个改过的文件跑 `node --check`
-- 每个补丁带 `only:` 限定目标文件（不限定的话，注 import 会命中 27 个文件，其中
-  `first-time-setup.js` 本来就 import 了 `APP_NAME`，直接变重复声明）
-
-## 开发
-
-```bash
-cd packages/agent
-npm install                 # 引擎包
-cd ../extensions-pi
-npm install                 # 扩展包（注意有 .npmrc，别改成别的装法，原因写在里面）
-```
-
-改了引擎补丁之后：
-
-```bash
-cd packages/agent
-node scripts/vendor.mjs --force     # 重新拉 dist + 打补丁
-```
-
-值得手动确认的四件事（这些脚本代替不了）：
-
-1. `lyu --version` 是 `0.2.0`
-2. 临时 HOME 下只生成 `.lyu`，`.pi` 一次都不出现
-3. TUI 里 `[Extensions]` 那 7 个都在，且**没有** `[Extension issues]` / `peerDependencies` 警告
-4. 横幅是 `Lyu v0.2.0`（TUI 只在 stdin 是终端时才画，管道里抓不到，得用 pty）
-
-## 延伸阅读
-
-引擎的完整文档随包发布在 `packages/agent/docs/`（链接指仓库里的相对路径）：
+引擎的完整文档随包发布在 `packages/agent/docs/`：
 
 - [配置总览](packages/agent/docs/configuration.md) · [设置项](packages/agent/docs/settings.md) · [模型与兼容端点](packages/agent/docs/models.md)
 - [扩展怎么写的](packages/agent/docs/extensions.md) · [slash 命令](packages/agent/docs/slash-commands.md) · [技能](packages/agent/docs/skills.md)
 - [MCP](packages/agent/docs/mcp.md) · [会话](packages/agent/docs/sessions.md) · [压缩](packages/agent/docs/compaction.md)
-- [安全与项目信任](packages/agent/docs/security.md) · [环境变量](packages/agent/docs/environment-variables.md)
+- [安全与项目信任](packages/agent/docs/security.md) · [环境变量](packages/agent/docs/environment-variables.md) · [容器化隔离](packages/agent/docs/containerization.md)
 
 改引擎补丁之前，先看 [`docs/lyu-migration-handoff.md`](docs/lyu-migration-handoff.md)：
-里面记了哪些地方不能动、哪些坑已经踩过（比如为什么 `grep 'Pi v'` 永远搜不到横幅）。
+里面记了哪些地方不能动、哪些坑已经踩过。
+
+---
 
 ## 已知限制
 
@@ -284,12 +381,12 @@ node scripts/vendor.mjs --force     # 重新拉 dist + 打补丁
 
 - **npm 上还没发**。`packages/agent` 依赖 `@lyu/extensions` 用的是 `file:../extensions-pi`
   （本地可复现、可验证）。真要发，得先发扩展包、再把这里换成版本号，否则用户装上就解析不到。
-- **`lyu update` 指向的是上游 pi 的发布源**，跟着它做会 `npm i -g @earendil-works/pi-coding-agent`，
-  把 `pi` 装回来。这个提示暂时请忽略，正在改成认自己的源。
 - **引擎里还有上游措辞**：`lyu --help` 的 `update [source|self|pi]`、部分文案里的 "pi"。
   只影响文字，不影响行为。
-- **`PI_ANNOTATE_DISABLE` 没人读**：`src/subagent/run.ts` 会往子进程塞它，但本仓没有任何地方消费；
-  真正关自动批注的是 `PI_PLANNOTATOR_AUTO_DISABLED`。
+- **`PI_ANNOTATE_DISABLE` 没人读**：`src/subagent/run.ts`、`src/sessions/ask.ts` 会往子进程塞它，
+  但本仓没有任何地方消费；真正关自动批注的是 `PI_PLANNOTATOR_AUTO_DISABLED`。
+
+---
 
 ## License
 

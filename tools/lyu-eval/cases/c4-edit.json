@@ -1,0 +1,12 @@
+{
+  "id": "c4-edit",
+  "prompt": "把 b.txt 里的 foo 改成 bar，改完只回复 done",
+  "expect": {
+    "finalMatches": "^\\s*done\\s*$",
+    "file": {
+      "path": "b.txt",
+      "contains": "bar",
+      "notContains": "foo"
+    }
+  }
+}
