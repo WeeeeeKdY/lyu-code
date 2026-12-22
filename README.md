@@ -163,8 +163,12 @@ lyu --mode json -p "..."     # 结构化输出
   豁免写 `~/.lyu/agent/guard.json` 的 `{ "allow": ["rule-id"] }`，审计落 `guard-audit.jsonl`。
 - **`memory` 不改 system prompt**，而是往对话尾部追加一条消息。system prompt 一变，
   KV 缓存前缀全失效，每轮多花一次完整 prefill 的钱。检索用本地 embedding
-  （`Xenova/bge-small-zh-v1.5`，约 24M，首次下到 `~/.lyu/agent/memory/models/`），
+  （默认 `Xenova/bge-small-zh-v1.5`，约 24M，首次下到 `~/.lyu/agent/memory/models/`），
   2000 条以内暴力余弦就够快，不引入向量库。
+  **嵌入模型可配置**：改 `~/.lyu/agent/memory.json` 的
+  `{ "embedModel": "...", "embedDtype": "q8", "embedPooling": "cls" }` 就行
+  （`"off"` = 不加载模型，只跑关键词检索）；换模型会在下次会话开始时后台整库重建向量
+  （维度变了旧向量不可比），也可以 `/memory model <id|off>`、`/memory reembed` 手动来。
   嵌入器坏了不会静默：`/memory` 里能看到原因，`PI_MEMORY_DEBUG=1` 还会在 stderr 说一声。
 - **`stats` 只提醒不熔断**。超 `PI_DAILY_BUDGET` 时提醒一次，不会把你正在干的事掐断。
 - **所有扩展的 hook 都 fail-open**：外部二进制不在、超时、返回畸形数据，结果都是「这轮少点料」，
@@ -186,7 +190,9 @@ lyu --mode json -p "..."     # 结构化输出
 | `PI_GUARD_AUDIT` | `0` = 不写审计日志 |
 | `PI_MEMORY_MODE` | `off` = 关记忆 |
 | `PI_MEMORY_OFFLINE` | `1` = 不下载模型（只用本地缓存） |
-| `PI_MEMORY_MODEL` / `PI_MEMORY_MODEL_DIR` | 换 embedding 模型 / 缓存目录 |
+| `PI_MEMORY_MODEL` / `PI_MEMORY_MODEL_DIR` | 换 embedding 模型 / 缓存目录（模型也能写在 `~/.lyu/agent/memory.json`：`embedModel` / `embedDtype` / `embedPooling`） |
+| `PI_MEMORY_MODEL_DTYPE` / `PI_MEMORY_MODEL_POOLING` | onnx 精度（`q8`/`fp16`/`fp32`）与池化（`cls`/`mean`） |
+| `PI_MEMORY_ARCHIVE` | `0` = 关掉自动冷热归档 |
 | `PI_MEMORY_DEBUG` | `1` = 嵌入器出问题时打到 stderr |
 | `PI_DAILY_BUDGET` | 当日花费提醒阈值（美元） |
 | `PI_SUBAGENT_DEPTH` / `PI_SUBAGENT_BIN` | 子代理层数（自增，用户一般别碰）/ 换 lyu 可执行文件 |
