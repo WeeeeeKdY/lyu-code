@@ -13,8 +13,9 @@ skills/       随包 skill（openui-lang）
 tests/        单测：bun tests/<name>.test.ts（不装引擎也能跑）
 ```
 
-`lyu-init` 里可以选装（默认只勾「装了就工作」的 7 个），想改就重跑 `lyu-init`，
-或直接编辑 `~/.lyu/agent/settings.json` 里那条 `packages` 的 `extensions` 数组。
+这 12 个扩展随包安装、默认全加载。要关掉其中几个，把它们从
+`~/.lyu/agent/settings.json` 里 `packages` 那条的 `extensions` 数组里去掉即可
+（`source` 是包根，`extensions` 就是加载清单）。
 
 ---
 
