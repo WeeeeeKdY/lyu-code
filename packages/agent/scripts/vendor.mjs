@@ -103,6 +103,27 @@ const PATCHES = [
 		],
 	},
 	{
+		id: "header-logo",
+		why:
+			"TUI 横幅的**大方块 logo**（非 Apple Terminal 走的那条：Linux / iTerm / VS Code 终端…）" +
+			"是上游手绘的 π 艺术字，写死在 piLogoLines() 里，没法从 APP_NAME 派生 —— " +
+			"结果 lyu 在 Linux 上启动还顶着 pi 的商标。这里让 supportsPiLogo() 恒为 false，" +
+			"统一走已经按 APP_NAME 打好的字标（Lyu）",
+		patches: [
+			{
+				only: "bundle/chunks/",
+				find: "function supportsPiLogo(){return!isAppleTerminalSession()}",
+				replace: "function supportsPiLogo(){return false}",
+				required: true,
+			},
+			{
+				only: "modes/interactive/components/pi-logo.js",
+				find: "export function supportsPiLogo() {\n    return !isAppleTerminalSession();\n}",
+				replace: "export function supportsPiLogo() {\n    return false;\n}",
+			},
+		],
+	},
+	{
 		id: "header-hint-copy",
 		kind: "brand",
 		why: "横幅下面那句自我介绍里点了两次 Pi。两份副本的引号形态不同：未压缩版是模板串，bundle 里是双引号字面量 —— 所以必须连引号一起换成模板串，否则 ${APP_NAME} 不会被求值，界面上会原样出现七个字符",
