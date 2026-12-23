@@ -13,7 +13,8 @@
 import { appendFileSync, closeSync, existsSync, openSync, readdirSync, readSync, rmSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
-import { getAgentDir } from "../../dist/config.js";
+// 同上：动态 import，让 ensure-dist 的提示先跑（静态 import 在链接阶段就炸）
+const { getAgentDir } = await import("../../dist/config.js");
 
 const HEAD_BYTES = 32 * 1024;
 const TAIL_BYTES = 64 * 1024;

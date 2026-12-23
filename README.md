@@ -120,6 +120,11 @@ npm install
 npm install -g .        # 或 npm link
 ```
 
+> `dist/`（vendored 的 pi 引擎，约 22M）**不入库**，是 `npm run vendor` 从上游发行版
+> 生成 + 打品牌补丁的；上面的 `npm install` 会通过 `prepare` 顺带跑一遍。
+> 如果你是 clone 完**直接** `npm install -g .`（软链装法不跑 prepare），会缺 dist ——
+> 那时跑一次 `npm run vendor` 就行（缺 dist 时命令行也会这么提示）。
+
 验证安装：
 
 ```bash

@@ -45,7 +45,8 @@ import { fileURLToPath } from "node:url";
 import { createNodeHttpHandler, createNodeWebSocketUpgradeHandler } from "@agentclientprotocol/sdk/experimental/node";
 import { AcpServer } from "@agentclientprotocol/sdk/experimental/server";
 import { WebSocketServer } from "ws";
-import { getAgentDir } from "../dist/config.js";
+// dist 用**动态** import：静态 import 会在链接阶段就解析，ensure-dist 那句提示来不及跑
+const { getAgentDir } = await import("../dist/config.js");
 import { createAcpAgent } from "./runtime/acp-agent.js";
 import { activeLock, describeLock } from "./runtime/session-lock.js";
 import { appendSessionInfo, deleteSession, findSession, listSessions } from "./runtime/session-store.js";

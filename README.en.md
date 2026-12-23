@@ -123,6 +123,11 @@ npm install
 npm install -g .        # or npm link
 ```
 
+> `dist/` (the vendored pi engine, ~22M) is **not checked in** — `npm run vendor` generates it
+> from the upstream release and applies the branding patches; the `npm install` above runs it via
+> `prepare`. If you skip that and go straight to `npm install -g .` (symlink install, no
+> `prepare`), dist will be missing — run `npm run vendor` once (the CLI says so too).
+
 Verify installation:
 
 ```bash

@@ -17,6 +17,8 @@
  *
  * 任何失败都不拦启动：注册不了也要让人能用，但要在 stderr 说一声，别装作没事。
  */
+// 必须在其它 import 之前：先确认 vendored 引擎在，否则后面会甩一串 ERR_MODULE_NOT_FOUND
+import "./ensure-dist.js";
 import { resolveExtensionsPackage } from "./extensions-package.js";
 import { ensureRegistered } from "./extension-registration.js";
 

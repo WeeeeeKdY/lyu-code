@@ -28,6 +28,7 @@
     "vendor": "node scripts/vendor.mjs",
     "brand-check": "node scripts/brand-check.mjs",
     "prepack": "node scripts/vendor.mjs",
+    "prepare": "node scripts/vendor.mjs",
     "test": "node test/extension-registration.test.mjs && node test/token-estimate.test.mjs && node test/session-lock.test.mjs && node test/event-schema.test.mjs && node test/acp.e2e.mjs && node test/serve.e2e.mjs && node test/acp-serve.e2e.mjs && node test/session-load.e2e.mjs",
     "publish:engine": "node scripts/publish.mjs"
   },
