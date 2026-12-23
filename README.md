@@ -73,7 +73,7 @@ lyu-code/
 │   │   ├── dist/               # vendored 的 pi 1.10.0 dist（约 22M，随包发布）
 │   │   ├── scripts/vendor.mjs  # 拉 dist + 按补丁表打补丁（品牌、修复）
 │   │   └── docs/               # 引擎文档（随包发）
-│   ├── extensions-pi/          # 扩展包：@lyu/extensions（12 个扩展 + src + tests）
+│   ├── extensions-pi/          # 扩展包：lyu-extensions（12 个扩展 + src + tests）
 │   └── extensions/
 │       ├── workflow/           # 可视化 Workflow 编排（服务 + 手写单文件前端）
 │       └── wf-agent-guard/     # workflow 节点子进程里的工具守卫
@@ -379,7 +379,7 @@ cd packages/extensions/workflow && npx tsc -p tsconfig.json && npm test
 
 诚实的清单，都是还没收尾的地方：
 
-- **npm 上还没发**。`packages/agent` 依赖 `@lyu/extensions` 用的是 `file:../extensions-pi`
+- **npm 上还没发**。`packages/agent` 依赖 `lyu-extensions` 用的是 `file:../extensions-pi`
   （本地可复现、可验证）。真要发，得先发扩展包、再把这里换成版本号，否则用户装上就解析不到。
 - **引擎里还有上游措辞**：`lyu --help` 的 `update [source|self|pi]`、部分文案里的 "pi"。
   只影响文字，不影响行为。

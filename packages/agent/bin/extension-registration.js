@@ -1,5 +1,5 @@
 /**
- * 把 @lyu/extensions 注册进引擎的 `settings.json`（`packages` 里一项），
+ * 把 lyu-extensions 注册进引擎的 `settings.json`（`packages` 里一项），
  * 让引擎启动时能加载到记忆 / 守卫 / 会话这些扩展。
  *
  * 两件防事故的事：
@@ -62,7 +62,7 @@ export function findConflictingPackage(dir, packages, ourRoot, ourExtensions = d
 }
 
 /**
- * 确保 `@lyu/extensions` 在 settings.json 的 `packages` 里。
+ * 确保 `lyu-extensions` 在 settings.json 的 `packages` 里。
  * 任何失败都不抛（启动器要照常把控制权交给引擎），但必须在 stderr 说一声。
  *
  * @returns {{ ok: boolean, changed?: boolean, reason?: "bad-json" | "conflict" | "write-failed", conflictWith?: string }}

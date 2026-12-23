@@ -74,7 +74,7 @@ lyu-code/
 │   │   ├── dist/               # vendored pi 1.10.0 dist (~22M, shipped with the package)
 │   │   ├── scripts/vendor.mjs  # fetch dist + apply the patch table (branding, fixes)
 │   │   └── docs/               # engine docs (shipped with the package)
-│   ├── extensions-pi/          # extension package: @lyu/extensions (12 extensions + src + tests)
+│   ├── extensions-pi/          # extension package: lyu-extensions (12 extensions + src + tests)
 │   └── extensions/
 │       ├── workflow/           # visual workflow engine (server + hand-written single-file frontend)
 │       └── wf-agent-guard/     # tool guard loaded inside workflow node subprocesses
@@ -378,7 +378,7 @@ The engine's full documentation ships in `packages/agent/docs/`:
 
 An honest list of what is not finished yet:
 
-- **Not on npm yet.** `packages/agent` depends on `@lyu/extensions` via `file:../extensions-pi`
+- **Not on npm yet.** `packages/agent` depends on `lyu-extensions` via `file:../extensions-pi`
   (reproducible and verifiable locally). Publishing means releasing the extension package first
   and switching this to a version range, otherwise installs will not resolve.
 - **Leftover upstream wording**: `lyu --help` still prints `update [source|self|pi]`, and some

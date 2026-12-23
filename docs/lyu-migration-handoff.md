@@ -25,7 +25,7 @@
 | A-1 长句文案 | `vendor.mjs` 里 `REBRAND` 表，替换 `"Pi can explain its own features..."` | 命中 2 个 js；剩 1 处在 `.js.map`（不上屏） |
 | item 2 记忆失败要说话 | `src/memory/embed.ts` 加 `explainEmbedderError()` / `describeEmbedderProblem()`；`extensions/memory.ts` 每会话报一次 + `/memory` 显示原因 + 跳过写入计数 | 单测 6 条；真会话输出 `[memory] 嵌入器不可用：本地没有模型缓存…` |
 | item 1 横幅（`Pi v0.2.0`） | `vendor.mjs` 的 `PATCHES` 把 `piWordmark()` 从写死的 `P`+`i` 改成从 `APP_NAME` 派生 | pty 实跑：Apple Terminal 分支出 `Lyu v0.2.0`，iTerm 分支出 logo + `v0.2.0`；裸 `Pi v` 命中 0 |
-| A-2 拆包（消 `peerDependencies` 警告） | 新建 `packages/extensions-pi`（`@lyu/extensions`）把 `extensions/` + `src/` 搬过去，host 模块走 `peerDependencies: "*"`；agent 只留引擎并依赖它；`lyu-init` 换成 `bin/lyu-init.js`（jiti 转 `.ts`） | pty 实跑：`[Extension issues]` 块消失、`[Extensions]` 里 7 个仍在；**真 `node_modules` 布局**（把包拷进 `node_modules/@lyu/extensions`，不是 symlink）下扩展照样加载；`lyu-init` 在同一布局下跑通；`npm pack --dry-run` 两个包都带齐 `extensions/`+`src/` / `bin/`；搬完后记忆扩展照样把 24M 模型下进临时 HOME（= `@huggingface/transformers` 从新包位置解析得到） |
+| A-2 拆包（消 `peerDependencies` 警告） | 新建 `packages/extensions-pi`（`lyu-extensions`）把 `extensions/` + `src/` 搬过去，host 模块走 `peerDependencies: "*"`；agent 只留引擎并依赖它；`lyu-init` 换成 `bin/lyu-init.js`（jiti 转 `.ts`） | pty 实跑：`[Extension issues]` 块消失、`[Extensions]` 里 7 个仍在；**真 `node_modules` 布局**（把包拷进 `node_modules/lyu-extensions`，不是 symlink）下扩展照样加载；`lyu-init` 在同一布局下跑通；`npm pack --dry-run` 两个包都带齐 `extensions/`+`src/` / `bin/`；搬完后记忆扩展照样把 24M 模型下进临时 HOME（= `@huggingface/transformers` 从新包位置解析得到） |
 
 | README 完整重写 | 根 `README.md` 换成新产品的：安装（源码）、接模型（`/login` / 环境变量 / `models.json`）、两个配置目录表、工具/扩展/命令/环境变量、两包架构与补丁纪律、延伸阅读、已知限制 | 所有 .md 链接逐个 `-f` 验过都在；bin/工具/env 变量名全对着代码核过（不是凭印象）；全局已装 `pi` 的前提下把那条会误报的校验改了 |
 | `lyu-init` 重写（原本是假货） | 不再写 `.lyu/config.yaml`，改为合并写 `<agent-dir>/models.json` + 建 `AGENTS.md`；扩展清单从扩展包 `package.json` 读；新增 `lyuAgentDir()` 不回落 `~/.pi` | pty 实跑向导（ollama 预设）→ 写 `~/.lyu/agent/models.json`；同一 HOME 下 `lyu --list-models` 出现 `gpt-4o 128K 16.4K` = 我写的元数据，证明引擎真读了；解析不了的 `models.json` 会中止不覆盖 |
@@ -57,9 +57,9 @@
    把 4 个 host 模块和 `typebox` 全部指向**引擎自己的**实例，扩展包里的副本永远轮不到被加载。
    这就是 `peerDependencies: "*"` 的本意，也是警告要表达的意思。
 4. **`file:` 依赖发布前必须换成版本号**。现在 `packages/agent/package.json` 写的是
-   `"@lyu/extensions": "file:../extensions-pi"`（本地可复现、可验证）；一旦真要发 npm，
+   `"lyu-extensions": "file:../extensions-pi"`（本地可复现、可验证）；一旦真要发 npm，
    这个 spec 会被原样发出去、装到用户机器上必然报错，必须先改成 `"0.2.0"` 并先把
-   `@lyu/extensions` 发上去。
+   `lyu-extensions` 发上去。
 
 ## 未完成
 
@@ -153,7 +153,7 @@ New version 1.6.1 is available. Run lyu update
 ## 环境备忘
 
 - 目录布局：`packages/agent` = 引擎包（`lyu-code`，带 vendored dist 和 `bin/lyu.js`），
-  `packages/extensions-pi` = 扩展包（`@lyu/extensions`）。两个包各自 npm 装依赖
+  `packages/extensions-pi` = 扩展包（`lyu-extensions`）。两个包各自 npm 装依赖
   （`packages/agent/node_modules` 是 npm 扁平布局，不是 pnpm；根 `node_modules` 是空的）
 - 网络：`github.com:443` 不通，`api.github.com` 和 `registry.npmjs.org` 正常 → 拉源码用 `gh api repos/<o>/<r>/tarball/<tag>`
 - 本地 pi 源码仓 `/Users/liuyuan/LangChainPractice/pi`：分支 `snapshot/v1.5.2` @ `2be548bd`（1.5.2 全量），`main` @ `20b78eaf`（v0.79.0）保留待将来 merge

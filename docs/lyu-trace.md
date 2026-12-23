@@ -18,7 +18,7 @@
 
 ## 1. 档 1：trace-recorder 扩展（已实现）
 
-`packages/extensions-pi/extensions/trace-recorder.ts`，随 `@lyu/extensions` 一起加载，不动 core。
+`packages/extensions-pi/extensions/trace-recorder.ts`，随 `lyu-extensions` 一起加载，不动 core。
 
 **做法：整包复制，不提炼。**
 会话文件原样复制一份，另生成一份 manifest 索引。不做「改写成 span」，因为提炼会丢东西（工具参数、工具输出、上下文注入），而 trace 的价值恰恰在能完整回放。

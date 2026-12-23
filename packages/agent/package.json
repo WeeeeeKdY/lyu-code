@@ -28,7 +28,8 @@
     "vendor": "node scripts/vendor.mjs",
     "brand-check": "node scripts/brand-check.mjs",
     "prepack": "node scripts/vendor.mjs",
-    "test": "node test/extension-registration.test.mjs && node test/token-estimate.test.mjs && node test/session-lock.test.mjs && node test/event-schema.test.mjs && node test/acp.e2e.mjs && node test/serve.e2e.mjs && node test/acp-serve.e2e.mjs && node test/session-load.e2e.mjs"
+    "test": "node test/extension-registration.test.mjs && node test/token-estimate.test.mjs && node test/session-lock.test.mjs && node test/event-schema.test.mjs && node test/acp.e2e.mjs && node test/serve.e2e.mjs && node test/acp-serve.e2e.mjs && node test/session-load.e2e.mjs",
+    "publish:engine": "node scripts/publish.mjs"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.15.0",
@@ -38,7 +39,7 @@
     "@earendil-works/pi-mcp": "1.10.0",
     "@earendil-works/pi-schema": "1.10.0",
     "@earendil-works/pi-tui": "1.10.0",
-    "@lyu/extensions": "file:../extensions-pi",
+    "lyu-extensions": "file:../extensions-pi",
     "@silvia-odwyer/photon-node": "0.3.4",
     "brace-expansion": "5.0.12",
     "chalk": "6.0.0",

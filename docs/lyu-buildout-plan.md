@@ -33,7 +33,7 @@
 
 **a. `npm:` 扩展的解析基准是 agent 目录。** 把它们原样抄进 `~/.lyu/agent/settings.json`，会去 `~/.lyu/agent/npm/node_modules` 找，那儿什么都没有。解法是软链共用一份 `npm/`。
 
-**b. `my-RTR` 开发副本与打包版工具撞名。** `~/.pi` 的配置里注册了 `~/my-RTR`（我们自己扩展的开发副本），它和 `@lyu/extensions` 是同一套 7 个文件，于是 `remember` / `spawn_subagent` / `todo` 三个工具重复注册、直接失败。解法：新配置里去掉开发副本，由打包版取代。
+**b. `my-RTR` 开发副本与打包版工具撞名。** `~/.pi` 的配置里注册了 `~/my-RTR`（我们自己扩展的开发副本），它和 `lyu-extensions` 是同一套 7 个文件，于是 `remember` / `spawn_subagent` / `todo` 三个工具重复注册、直接失败。解法：新配置里去掉开发副本，由打包版取代。
 
 **c. 第三方 TUI 扩展会把 "Pi" 品牌画回来。** `pi-open-tui` 的标题框硬编 `Pi`，`pi-beautiful-tui` 的 `i18n.ts` 里是 `有问题尽管问 Pi`，`pi-powerline-footer/welcome.ts` 里是 `Welcome back!` + ` pi agent `。**这些都不是我们引擎的漏补丁** —— 已经用「同 cwd、只换 HOME」的隔离实验证明过。第一轮迁移先把 `pi-open-tui` 留在外面，其余照迁。
 

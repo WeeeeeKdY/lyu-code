@@ -1,4 +1,4 @@
-# @lyu/extensions — Lyu 随包扩展
+# lyu-extensions — Lyu 随包扩展
 
 引擎本身（vendored pi）只提供 agent loop 和工具协议；**产品能力都在这里**：门禁、长期记忆、
 跨会话协作、子代理、成本统计、Skill 开关、Trace、OpenUI 渲染……
