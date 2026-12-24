@@ -1383,12 +1383,16 @@ function findGuardExtPath(): string {
   if (guardExtPath) return guardExtPath;
   const distDir = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
+    process.env.WORKFLOW_AGENT_GUARD,
+    // 随包发出去的那份：npm 装的包里没有兄弟目录，prepack 会把
+    // wf-agent-guard/src/index.ts 拷成这里的 agent-guard.ts（.js 是旧布局）
     path.join(distDir, "agent-guard.js"),
+    path.join(distDir, "agent-guard.ts"),
     path.resolve(distDir, "..", "..", "wf-agent-guard", "dist", "index.js"),
     // 未编译直接加载（引擎支持 .ts 扩展）时走这条：src/ 与 dist/ 都在包根下一层，
     // 所以上面那条对 dist/ 成立、这条对 src/ 成立，两条都留着不需要分支。
     path.resolve(distDir, "..", "..", "wf-agent-guard", "src", "index.ts"),
-  ];
+  ].filter((value): value is string => Boolean(value));
   const candidate = candidates.find(file => fs.existsSync(file));
   if (!candidate) throw new Error("缺少工作流工具守卫扩展；拒绝无隔离执行");
   guardExtPath = candidate;

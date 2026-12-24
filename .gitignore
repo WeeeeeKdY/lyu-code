@@ -5,3 +5,6 @@ dist/
 *.map
 .gitnexus
 .claude/
+
+# npm 发布时由 scripts/copy-guard.mjs 生成
+packages/extensions/workflow/src/agent-guard.ts
