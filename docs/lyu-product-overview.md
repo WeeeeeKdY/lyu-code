@@ -1,108 +1,148 @@
-# Lyu & Lyu Desktop：一个可扩展的终端 Agent 产品
+# Lyu & Lyu Desktop: an extensible terminal agent product
 
-## 一句话
+## In one line
 
-Lyu 是一套自有的 AI 编码 Agent 产品：终端形态 `lyu` 是完整的可交互编码代理，桌面形态 `Lyu.app` 是它的图形外壳，两端共享同一个引擎、同一份配置、同一套扩展。
+Lyu is our own AI coding agent product: the terminal form `lyu` is a complete interactive coding
+agent, the desktop form `Lyu.app` is its graphical shell, and both share one engine, one config,
+one set of extensions.
 
-## 产品定位
+## Positioning
 
-不是"又一个 AI 对话框"，而是**可扩展的 Agent 运行时**：
+Not "yet another AI chat box", but an **extensible agent runtime**:
 
-- 终端里 `lyu` 直接工作，不需要额外守护进程
-- 桌面端通过同一引擎驱动会话，把 Agent 能力搬进图形界面
-- 扩展是第一等公民：7 个自研扩展构成产品差异，而不是挂在核心上的插件
+- In the terminal, `lyu` works directly — no extra daemon
+- The desktop app drives sessions through the same engine, bringing agent capabilities into a GUI
+- Extensions are first-class: 7 in-house extensions *are* the product difference, rather than
+  plugins bolted onto a core
 
-## 架构
+## Architecture
 
 ```
 ┌─────────────────────┐        ┌──────────────────────┐
-│  Lyu.app（桌面）     │        │  lyu（终端）          │
-│  Electron 白标外壳   │        │  TUI + 交互模式        │
+│  Lyu.app (desktop)  │        │  lyu (terminal)      │
+│  Electron white-label│       │  TUI + interactive   │
 └──────────┬──────────┘        └──────────┬───────────┘
            │ spawn / RPC                  │
            └──────────────┬───────────────┘
                           ▼
               ┌───────────────────────┐
-              │  引擎包 lyu-code       │
-              │  vendored 上游发行版    │
-              │  身份来自 piConfig      │
+              │  engine package       │
+              │  lyu-code             │
+              │  vendored upstream    │
+              │  identity from piConfig│
               └───────────┬───────────┘
-                          │ 加载扩展包
+                          │ loads the extension package
                           ▼
               ┌───────────────────────┐
-              │ lyu-extensions       │
-              │ 7 个扩展（自有）        │
+              │ lyu-extensions        │
+              │ 7 in-house extensions │
               └───────────────────────┘
 ```
 
-**关键设计：引擎与扩展拆成两个包。** 引擎运行时依赖的 4 个 host 模块，扩展必须以 `peerDependencies: "*"` 声明，否则会装出重复副本、绕过扩展加载器（引擎启动时会直接警告）。同一个 `package.json` 既当宿主又当扩展必然冲突 —— 这是拆包的直接动因，不是洁癖。
+**Key design: engine and extensions are two packages.** The 4 host modules the engine depends on
+at runtime must be declared by extensions as `peerDependencies: "*"`, otherwise a duplicate copy
+gets installed and bypasses the extension loader (the engine warns about this at startup). One
+`package.json` acting as both host and extension is guaranteed to conflict — that is the direct
+reason for the split, not tidiness.
 
-## 自研扩展（产品差异所在）
+## In-house extensions (where the product difference lives)
 
-| 扩展 | 解决什么 |
+| Extension | What it solves |
 | --- | --- |
-| `memory` | 跨会话长期记忆，本地嵌入（24M 模型缓存在 agent 目录），不联外网 |
-| `guard` | 危险操作前置拦截 + 审计日志 |
-| `subagent` | 把独立任务派给子代理，过程不占主上下文 |
-| `todo` | 分步计划维护，做完一步更新一步 |
-| `stats` | 用量与成本统计 |
-| `codegraph` | 代码结构索引与查询 |
-| `plannotator-auto` | 自动代码评审、人工批注回传 |
+| `memory` | Long-term memory across sessions, local embeddings (a 24M model cached in the agent dir), no outbound network |
+| `guard` | Pre-flight blocking of dangerous operations + audit log |
+| `subagent` | Hands an independent task to a subagent without spending the main context |
+| `todo` | Keeps a step plan, updated after each step |
+| `stats` | Usage and cost accounting |
+| `codegraph` | Code structure index and queries |
+| `plannotator-auto` | Automatic code review with human annotations fed back |
 
-**共同的设计约束**（写进代码，不靠自觉）：
+**Shared design constraints** (enforced in code, not by good intentions):
 
-- 任何 hook 永不打断会话 —— 但**失败必须说一声**。降级可以，静默降级不行
-- 扩展里不许写死 `~/.pi`，一律走 `agentDir()` 解析
-- 配置目录跟着产品走（`~/.lyu/agent`），项目目录 `.lyu/`，读的时候兼容老 `.pi/`
+- No hook ever interrupts a session — but **a failure must say so**. Degrading is fine, degrading
+  silently is not
+- No hardcoded `~/.pi` in extensions; always resolve through `agentDir()`
+- The config directory follows the product (`~/.lyu/agent`), project directories use `.lyu/`, and
+  reads stay compatible with the old `.pi/`
 
-## 身份与配置：一个容易漏的坑
+## Identity and config: one easy-to-miss trap
 
-引擎的身份（产品名、配置目录名、环境变量名）全部来自包的 `piConfig`：
+The engine's identity (product name, config directory name, environment variable names) all comes
+from the package's `piConfig`:
 
 ```json
 { "piConfig": { "name": "lyu", "configDir": ".lyu" } }
 ```
 
-于是 `LYU_CODING_AGENT_DIR`、`~/.lyu/agent`、`lyu` 命令名全部自动派生 —— 品牌名只有一处来源，没有第二个地方需要同步。
+So `LYU_CODING_AGENT_DIR`, `~/.lyu/agent` and the `lyu` command name are all derived
+automatically — the brand name has a single source and nothing else needs syncing.
 
-**踩过的坑记在这里：** 字面量 grep 不到 ≠ 引擎不支持。`LYU_CODING_AGENT_DIR` 在 dist 里搜不到，因为它是由 `${APP_NAME.toUpperCase()}_CODING_AGENT_DIR` 在运行时拼出来的。差点为这个"不存在的 bug"动手改引擎。
+**The trap, recorded here:** a literal grep not finding something does not mean the engine does not
+support it. `LYU_CODING_AGENT_DIR` cannot be found in the dist because it is assembled at runtime
+from `${APP_NAME.toUpperCase()}_CODING_AGENT_DIR`. We nearly changed the engine to fix a bug that
+did not exist.
 
-## 引擎升级：vendored + 可回归的补丁层
+## Engine upgrades: vendored + a regression-tested patch layer
 
-引擎层不 fork 源码，而是**锁定上游发行版**（21M 自包含 dist，`vendor.piCLI` 声明版本），产品层完全自有。理由：上游修 bug 只需改一个版本号；一旦 fork，就要长期维护一个 72 万行的引擎。
+We do not fork the engine source; we **pin an upstream release** (a 21M self-contained dist with
+the version declared by `vendor.piCLI`) while the product layer is entirely ours. The reason:
+upstream fixes cost one version bump, whereas forking means maintaining a 720k-line engine forever.
 
-上游有极少数地方把产品名写死了，改了品牌就必须打补丁。补丁遵循两条铁律：
+There are a very few places where upstream hardcodes the product name, and a brand change requires
+patching them. Two iron rules for patches:
 
-1. **绝不硬编成 "Lyu"** —— 只许把「写死的 pi」换成「从 `APP_NAME` 派生」。`APP_NAME = "pi"` 时结果必须与上游逐字节一致，否则那不是改品牌而是分叉
-2. **打不上就中止** —— 命中 0 次等于没打，装上去的东西会静默说谎，比装不上更糟
+1. **Never hardcode "Lyu"** — only replace a hardcoded `pi` with something derived from `APP_NAME`.
+   With `APP_NAME = "pi"` the result must be byte-identical to upstream; otherwise it is a fork,
+   not a rebrand
+2. **Abort if a patch does not apply** — zero matches means nothing changed, and what gets installed
+   would silently lie, which is worse than not installing at all
 
-打完还逐个 `node --check` 体检。这条不是形式主义：曾有一次补丁把 import 注进了 27 个组件文件，其中一个本来就 import 了同名符号，变成重复声明、语法直接错，而它是包里没被引用的副本 —— 不体检就永远发现不了。
+After patching, every file gets a `node --check` physical. This is not ceremony: one patch once
+injected imports into 27 component files, and one of them already imported a symbol of the same
+name — a duplicate declaration and a hard syntax error, in an unreferenced copy inside the package.
+Without the check it would never have been found.
 
-## 桌面端（Lyu.app）
+## Desktop (Lyu.app)
 
-Electron 白标构建，bundle id `sh.lyu.desktop`，自定义 About 面板，隐藏上游社区链接，关闭自动更新通道（否则会被上游安装包覆盖）。
+An Electron white-label build: bundle id `sh.lyu.desktop`, a custom About panel, upstream community
+links hidden, and the auto-update channel disabled (otherwise an upstream installer would overwrite it).
 
-两个只有踩过才知道的点：
+Two things you only learn the hard way:
 
-- **打包顺序错了会白屏**：桌面端的 `build` 不构建前端 bundle，缺那一步打出来的 App 窗口是空的，而 electron-builder 对缺失的 `extraResources` 不报错，只静默拷一个空目录
-- **Finder 启动拿不到 shell 的 PATH**：Electron 从 Dock 启动继承的是 launchd 的环境，所以需要主动 spawn 登录 shell 抓环境，否则找不到 CLI
+- **Wrong build order gives a white screen**: the desktop `build` does not build the frontend
+  bundle, so skipping that step produces an app with an empty window — and electron-builder does
+  not complain about a missing `extraResources`, it just silently copies an empty directory
+- **Finder launches do not get the shell's PATH**: an Electron app launched from the Dock inherits
+  launchd's environment, so a login shell has to be spawned to capture it, otherwise the CLI cannot
+  be found
 
-桌面端与引擎的连接点目前有两处：CLI 命令解析（经环境变量可覆盖）和 Workflow tab（指向本地 `127.0.0.1:18789`，服务由 workflow 扩展在会话启动时拉起）。把这两处接成真正打通，是当前进行中的工作。
+There are currently two connection points between the desktop app and the engine: CLI command
+resolution (overridable through an environment variable) and the Workflow tab (pointing at local
+`127.0.0.1:18789`, started by the workflow extension when a session begins). Turning these two into
+a real integration is the work in progress.
 
-## 迁移工程：把用户从旧版无损搬到新版
+## Migration engineering: moving users from the old build to the new one without loss
 
-一次真实的引擎大版本迁移（0.87.1 → 1.5.2），涉及：
+One real major engine migration (0.87.1 → 1.5.2), covering:
 
-- **配置迁移**：11 条扩展开关、模型/provider 定义、全局指令、项目信任记录
-- **容易漏的一处**：项目信任是**按 agent 目录分开存的**。不种信任文件，扩展一个都不加载，而且**不报错** —— 用户会以为功能坏了，实际是静默跳过
-- **工具撞名**：开发副本与打包版同时注册时，同名工具重复注册直接失败，需要去重
-- **回退路径**：旧版本在 npm 上有发布，一行命令可回退；迁移前把旧目录整体备份而不是删除
+- **Config migration**: 11 extension toggles, model/provider definitions, global instructions,
+  project trust records
+- **The easy one to miss**: project trust is **stored per agent directory**. Without seeding the
+  trust file not a single extension loads — and **nothing errors** — the user thinks features are
+  broken while they are actually being skipped silently
+- **Tool name collisions**: with a development copy and the packaged build both loaded, registering
+  the same tool twice fails outright; duplicates have to be removed
+- **A way back**: the old version is published on npm, so one command reverts; back the old
+  directory up in full instead of deleting it before migrating
 
-验证一律走实测：`lyu --version`、真实模型调用返回、TUI 里 `[Extensions]` 逐个在列、pty 抓原始字节确认品牌字符串。不接受"看起来好了"。
+Verification is always hands-on: `lyu --version`, a real model call returning, every entry in the
+TUI's `[Extensions]` list, `pty`-captured raw bytes to confirm the brand string. "It looks fine" is
+not accepted.
 
-## 已知限制（不藏）
+## Known limits (not hidden)
 
-- 第三方 TUI 扩展自带上游品牌，除非改它们或不用它们
-- 版本检查目前指向上游发布源，待改为自有发布源
-- 桌面端 daemon 数据目录仍是上游的，白标只到 UI 层
-- vendored 发行版的 LICENSE/NOTICE 需要随包补齐（合规义务，不是可选项）
+- Third-party TUI extensions carry upstream branding unless you patch them or drop them
+- The version check still points at the upstream release source; to be moved to our own
+- The desktop daemon's data directory is still upstream's — white-labelling stops at the UI layer
+- The vendored release's LICENSE/NOTICE have to ship with the package (a compliance obligation, not
+  an option)

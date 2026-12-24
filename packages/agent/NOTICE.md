@@ -1,21 +1,23 @@
-# NOTICE — 第三方代码与改动声明
+# NOTICE — third-party code and what we changed
 
-本包（`lyu-code`）内含第三方代码。这份文件把「用了谁的、改了什么」写清楚，
-不是可选项：MIT 要求随分发保留版权声明，而改动记录是为了让下游能判断信任边界。
+This package (`lyu-code`) contains third-party code. This file spells out whose code it is and
+what we changed. It is not optional: MIT requires the copyright notice to travel with any
+distribution, and the change record is what lets downstream judge the trust boundary.
 
-## 1. 内含的上游代码
+## 1. Upstream code contained here
 
-`dist/`、`docs/`、`schemas/` 来自以下 npm 包的发布产物：
+`dist/`, `docs/` and `schemas/` come from the published artifacts of these npm packages:
 
-| 项目 | 版本 | 许可证 | 版权 |
+| Project | Version | License | Copyright |
 | --- | --- | --- | --- |
 | `@earendil-works/pi-coding-agent` | 1.10.0 | MIT | Copyright (c) 2026 Earendil Inc. |
 
-取件方式见 `scripts/vendor.mjs`：`npm pack` 后解包，把 `dist/` `docs/` `schemas/`
-原样拷入，然后按补丁表改少数几处（见下节）。**我们不分叉上游源码树**，
-也不另行维护引擎实现；上游的修复靠更换 `package.json` 里的 `vendor.piCLI` 版本获得。
+How it is fetched is in `scripts/vendor.mjs`: `npm pack`, unpack, copy `dist/` `docs/` `schemas/`
+in as-is, then apply a small number of edits from a patch table (see below). **We do not fork the
+upstream source tree**, nor do we maintain an engine implementation of our own; upstream fixes
+arrive by bumping `vendor.piCLI` in `package.json`.
 
-上游包的 MIT 许可证全文：
+The upstream package's MIT license, in full:
 
 ```
 MIT License
@@ -41,62 +43,78 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## 2. 我们对它做了什么
+## 2. What we did to it
 
-补丁全部定义在 `scripts/vendor.mjs` 的 `PATCHES` 里，可逐条对照。分两类：
+Every patch is defined in `PATCHES` in `scripts/vendor.mjs` and can be checked one by one. Two kinds:
 
-### 2.1 换品牌（`kind: "brand"`）
+### 2.1 Brand only (`kind: "brand"`)
 
-只把写死的 `pi` 换成从 `APP_NAME` 派生的值。把 `piConfig.name` 设回 `"pi"` 时，
-这些补丁的结果与上游逐字节等价 —— 也就是说这一类没有改变任何行为。
+These only replace hardcoded `pi` with a value derived from `APP_NAME`. With `piConfig.name` set
+back to `"pi"` the result is byte-identical to upstream — i.e. this kind changes no behaviour.
 
-- `header-wordmark` —— TUI 横幅字标：上游把 `P` 和 `i` 两个字母写死在函数里
-- `header-hint-copy` —— 横幅下那句自我介绍
+- `header-wordmark` — the TUI banner wordmark: upstream hardcodes the two letters `P` and `i`
+- `header-hint-copy` — the self-introduction line under the banner
 
-### 2.2 换行为（`kind: "policy"`）
+### 2.2 Behaviour (`kind: "policy"`)
 
-这一类**有意不追求与上游等价**，因为原行为指向的是上游自己的基础设施。
-每条都留了环境变量出口，也都在这里显式声明：
+These **deliberately do not aim for upstream equivalence**, because the original behaviour points
+at upstream's own infrastructure. Each has an environment-variable escape hatch and is declared
+here explicitly:
 
-| 改动 | 上游原本的行为 | 现在 | 可否改回 |
+| Change | Upstream behaviour | Now | Can it be restored? |
 | --- | --- | --- | --- |
-| 发布源 | 向 `pi.dev/api/latest-version` 查最新版 | 向 npm 上的 `lyu-code` 查 | `LYU_LATEST_VERSION_URL` |
-| 更新日志链接 | 「有新版本」提示链到 `pi.dev/changelog` | 链到本仓 releases | `LYU_CHANGELOG_URL` |
-| 下载提示 | 装不上更新时指向上游 `pi` 的 releases | 指向本仓 releases | `LYU_DOWNLOAD_URL` |
-| 安装脚本提示 | 提示里给的是 `curl -fsSL https://pi.dev/install.sh \| sh` | 指向本仓的安装说明 | 不支持 |
-| token 兜底估算（usage） | 只要 `calculateContextTokens(usage) > 0` 就采信这条 usage | prompt 侧（`input`+`cacheRead`+`cacheWrite`）为 0 的 usage 视为不可信，退回按消息内容估算 | `LYU_TOKEN_FALLBACK=0` |
-| token 兜底估算（字符→token） | 一律 `chars / 4`（英文经验值） | CJK 记 4 个字符权重、其余记 1，再统一 `/ 4`（汉字≈1 token，英文仍是 4 字符≈1 token） | `LYU_TOKEN_FALLBACK=0` |
+| Release source | Asks `pi.dev/api/latest-version` for the latest version | Asks npm for `lyu-code` | `LYU_LATEST_VERSION_URL` |
+| Changelog link | The "new version available" hint links to `pi.dev/changelog` | Links to this repo's releases | `LYU_CHANGELOG_URL` |
+| Download hint | When an update cannot be installed, points at upstream `pi`'s releases | Points at this repo's releases | `LYU_DOWNLOAD_URL` |
+| Install-script hint | Suggests `curl -fsSL https://pi.dev/install.sh \| sh` | Points at this repo's install instructions | not supported |
+| Token fallback estimate (usage) | Trusts a usage record as soon as `calculateContextTokens(usage) > 0` | Treats a usage with a zero prompt side (`input`+`cacheRead`+`cacheWrite`) as untrustworthy and falls back to estimating from message content | `LYU_TOKEN_FALLBACK=0` |
+| Token fallback estimate (chars→tokens) | Always `chars / 4` (an English rule of thumb) | CJK characters weigh 4, everything else 1, then `/ 4` uniformly (≈1 token per Han character, still ≈4 characters per token in English) | `LYU_TOKEN_FALLBACK=0` |
 
-**安装遥测**：1.5.2 时我们有一条 `install-telemetry-removed` 补丁（把 `reportInstallTelemetry`
-改成立即返回，不再往 `pi.dev/api/report-install` 报记录）。**1.7.0 上游自己把 `reportInstallTelemetry`
-删了**（1.10.0 的 dist 里 `report-install` 已搜不到），所以那条补丁整条删除 —— 行为没变（都不再上报），
-只是不再需要动代码。
+**Install telemetry**: at 1.5.2 we carried an `install-telemetry-removed` patch (made
+`reportInstallTelemetry` return immediately so nothing was reported to
+`pi.dev/api/report-install`). **Upstream itself deleted `reportInstallTelemetry` in 1.7.0**
+(`report-install` can no longer be found in the 1.10.0 dist), so that patch was deleted in full —
+behaviour is unchanged (nothing is reported either way), the code just no longer needs touching.
 
-两条 token 补丁的来由：部分本地 relay（如 `catpaw-anthropic-relay`）回的 `input_tokens` 是 0、只有 `output_tokens` 非 0。上游 `calculateContextTokens` 走 `totalTokens || input + output + …`，算出的是 `output` 那几百，仍然 > 0 —— 于是被当成有效 usage 采信，上下文被算成几百 token，`shouldCompact` 永不触发。而它退回去的兜底估算又是 `chars / 4`，中文按这个口径会低估 3–4 倍，同样压不出来。两条合起来才成立：先不信那条 usage，再把兜底估算换算成中文口径。
+Where the two token patches come from: some local relays (e.g. `catpaw-anthropic-relay`) return
+`input_tokens: 0` with only `output_tokens` non-zero. Upstream's `calculateContextTokens` goes
+through `totalTokens || input + output + …`, which yields the few hundred `output` tokens — still
+> 0 — so the usage is trusted, the context is computed as a few hundred tokens, and
+`shouldCompact` never fires. And its fallback estimate is `chars / 4`, which underestimates Chinese
+by 3–4×, so that does not trigger compaction either. Both patches are needed together: first stop
+trusting that usage, then measure the fallback in Chinese terms.
 
-改发布源的实际效果：`lyu update` 不会再 `npm i -g` 把上游 `pi` 装回来。
-`lyu-code` 与上游包名不同，因此上游那套「先卸旧包再装新包」的分支也不会被触发；
-当发布源里的版本不高于当前版本时，它打印的是 already up to date，不会降级。
+The practical effect of the release-source change: `lyu update` will no longer `npm i -g` upstream
+`pi` back in. And because `lyu-code` has a different package name than upstream, upstream's
+"uninstall the old package, then install the new one" branch is not taken either; when the version
+at the release source is not newer than the current one it prints already up to date, and does not
+downgrade.
 
-## 3. 仍然是上游的服务（已知、未改）
+## 3. Upstream services we still point at (known, unchanged)
 
-以下能力指向上游托管的服务。它们只在用户主动使用时触发，或者在我们这种装法下根本走不到。
-这里列出来是为了不制造误解 —— 包括 `scripts/brand-baseline.json` 里那 83 处 `pi.dev` 的去向：
+These point at upstream-hosted services. They only fire when the user actively uses them, or are
+unreachable in our distribution shape. They are listed here so nobody is misled — including where
+the 83 `pi.dev` occurrences in `scripts/brand-baseline.json` went:
 
-- `/share` 会话分享的查看页默认 `https://pi.dev/session/`（4 处，可用 `PI_SHARE_VIEWER_URL` 覆盖）。
-  我们没有自己的查看器，所以保留默认值而不是把功能做成坏的。
-- 模型网关 `radius.pi.dev`（55 处）—— 上游托管的中转服务，属于 provider 配置的一部分。
-- OAuth 客户端元数据 `https://pi.dev/oauth`（2 处）—— 登录流程里的 client metadata 地址。
-- 主题文件 / MCP 配置的 JSON Schema 地址 `pi.dev/schemas/theme.schema.json`（2 处）、
-  `pi.dev/schemas/mcp.schema.json`（1 处，只在注释里）—— 只是给编辑器的校验提示。
-- bun 单文件版的自更新源 `pi.dev/api/installer/releases`（2 处）—— 只有存在 `managed-install.json`
-  标记时才会用到，而我们的分发形态（npm 全局安装）从不会创建它，属于走不到的分支。
-- 远端模型目录 `https://pi.dev`（1.10.0 新增 `core/remote-catalog-provider.js`）—— 模型目录从 pi.dev
-  拉、4 小时刷新。但 CLI 里所有 `ModelRuntime.create` 都传 `allowModelNetwork: false`，**不会联网**
-  （只有 SDK 显式开才走）；另外 `PI_OFFLINE` 能关掉启动时的全部网络请求（版本检查 + 目录刷新）。
-- 部分报错与迁移提示里链到上游仓库的文档和 issue —— 那里确实是相关行为的定义处。
+- The `/share` session viewer page defaults to `https://pi.dev/session/` (4 places, overridable
+  with `PI_SHARE_VIEWER_URL`). We have no viewer of our own, so keeping the default is better than
+  shipping a broken feature.
+- Model gateway `radius.pi.dev` (55 places) — an upstream-hosted relay, part of provider config.
+- OAuth client metadata `https://pi.dev/oauth` (2 places) — the client metadata URL in the login flow.
+- JSON Schema URLs for theme files / MCP config `pi.dev/schemas/theme.schema.json` (2 places) and
+  `pi.dev/schemas/mcp.schema.json` (1 place, only in a comment) — editor validation hints only.
+- The bun single-file build's self-update source `pi.dev/api/installer/releases` (2 places) — only
+  reached when a `managed-install.json` marker exists, and our distribution shape (npm global
+  install) never creates one, so it is an unreachable branch.
+- The remote model catalog `https://pi.dev` (new in 1.10.0, `core/remote-catalog-provider.js`) —
+  the catalog is fetched from pi.dev and refreshed every 4 hours. But every `ModelRuntime.create`
+  in the CLI passes `allowModelNetwork: false`, so **it does not go online** (only the SDK goes
+  online when it opts in); `PI_OFFLINE` also disables all startup network requests (version check +
+  catalog refresh).
+- Some error and migration messages link to the upstream repo's docs and issues — that is where the
+  relevant behaviour is defined.
 
-## 4. 不在本包内的第三方程序
+## 4. Third-party programs that are not in this package
 
-`gitnexus`、`codebase-memory-mcp` 由 `install.sh` 单独从 npm 全局安装，
-是独立程序，不随本包分发，各自遵循其自身许可证。
+`gitnexus` and `codebase-memory-mcp` are installed globally from npm by `install.sh` separately.
+They are independent programs, not distributed with this package, and each follows its own license.

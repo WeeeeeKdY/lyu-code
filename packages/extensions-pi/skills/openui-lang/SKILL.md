@@ -1,20 +1,23 @@
 ---
 name: openui-lang
-description: OpenUI Lang 语法速查。调用 render_ui 前必须读它，避免写成 JSON 或 Markdown。
+description: OpenUI Lang syntax cheat sheet. Read it before calling render_ui so you do not write JSON or Markdown by mistake.
 ---
 
-# OpenUI Lang：给 `render_ui` 用的界面描述语言
+# OpenUI Lang: the UI description language used by `render_ui`
 
-你看不到渲染结果，所以**必须一次写对**。这个文件是这门语言的全部规则。
+You cannot see the rendered result, so **you have to get it right the first time**. This file is
+every rule the language has.
 
-## 什么时候用
+## When to use it
 
-用户要**看**一个东西而不是**读**一段话时：仪表盘、指标对比、表单草稿、流程时间线、数据表、状态面板。
-纯文本能说清的事（解释代码、报错原因、操作步骤）**不要**用，直接用 markdown 回答。
+When the user needs to **look at** something rather than **read** a paragraph: dashboards, metric
+comparisons, form drafts, process timelines, data tables, status panels.
+If plain text says it (explaining code, why something failed, steps to take) **do not** use it —
+answer in markdown directly.
 
-## `lang` 参数应该是一段 openui-lang 程序
+## The `lang` argument is one openui-lang program
 
-不是 JSON，不是 Markdown，不是 JSX。每一行形如 `名字 = 表达式`，`root` 是入口。
+Not JSON, not Markdown, not JSX. Each line has the form `name = expression`, and `root` is the entry point.
 
 ## Syntax Rules
 
@@ -31,58 +34,59 @@ description: OpenUI Lang 语法速查。调用 render_ui 前必须读它，避�
 
 Arguments marked with ? are optional. Sub-components can be inline or referenced; prefer references for better streaming.
 
-Stack(children?: any[], gap?: "s" | "m" | "l") — 纵向堆叠子元素；gap 控制间距
-Row(children?: any[], gap?: "s" | "m" | "l", align?: "start" | "center" | "end") — 横向排列子元素
-Card(title: string, children?: any[], subtitle?: string) — 带标题的卡片容器
-Heading(text: string, level?: "1" | "2" | "3") — 标题，level 1-3
-Text(text: string, tone?: "default" | "muted") — 正文段落
-Stat(label: string, value: string, delta?: string) — 单个指标：标签 + 数值 + 可选变化
-Table(columns: string[], rows: string[][]) — 表格：列名数组 + 行数组
-Chart(kind: "bar" | "line" | "pie", labels: string[], values: number[]) — 柱状/折线/饼图，labels 与 values 等长
-Progress(value: number, label?: string) — 进度条，0-100
-Input(label: string, placeholder?: string, value?: string) — 单行输入框
-Button(text: string, intent?: "primary" | "secondary" | "danger") — 按钮，intent 决定样式
-Select(label: string, options: string[], value?: string) — 下拉选择
-Alert(tone: "info" | "success" | "warn" | "error", text: string) — 提示条，tone 决定语义色
-Badge(text: string, tone?: "neutral" | "info" | "success" | "warn" | "error") — 状态标签
-Timeline(items: {at: string, text: string}[]) — 时间线：每项 {at, text}
+Stack(children?: any[], gap?: "s" | "m" | "l") — stacks children vertically; gap controls spacing
+Row(children?: any[], gap?: "s" | "m" | "l", align?: "start" | "center" | "end") — lays children out horizontally
+Card(title: string, children?: any[], subtitle?: string) — a card container with a title
+Heading(text: string, level?: "1" | "2" | "3") — a heading, level 1-3
+Text(text: string, tone?: "default" | "muted") — a body paragraph
+Stat(label: string, value: string, delta?: string) — one metric: label + value + optional change
+Table(columns: string[], rows: string[][]) — a table: column names + rows
+Chart(kind: "bar" | "line" | "pie", labels: string[], values: number[]) — bar/line/pie chart; labels and values must have the same length
+Progress(value: number, label?: string) — a progress bar, 0-100
+Input(label: string, placeholder?: string, value?: string) — a single-line input
+Button(text: string, intent?: "primary" | "secondary" | "danger") — a button; intent picks the style
+Select(label: string, options: string[], value?: string) — a dropdown
+Alert(tone: "info" | "success" | "warn" | "error", text: string) — a notice bar; tone picks the semantic colour
+Badge(text: string, tone?: "neutral" | "info" | "success" | "warn" | "error") — a status chip
+Timeline(items: {at: string, text: string}[]) — a timeline, each item {at, text}
 
-## 例子
+## Examples
 
-指标 + 图表：
+A metric plus a chart:
 
 ```
 root = Stack([s1, s2, c], "m")
-s1 = Stat("本周构建数", "42", "+8")
-s2 = Stat("失败率", "2.4%", "-0.6%")
-c = Chart("bar", ["周一","周二","周三"], [8, 12, 9])
+s1 = Stat("Builds this week", "42", "+8")
+s2 = Stat("Failure rate", "2.4%", "-0.6%")
+c = Chart("bar", ["Mon","Tue","Wed"], [8, 12, 9])
 ```
 
-卡片里放表格（children 用引用，别内联）：
+A table inside a card (pass children by reference, not inline):
 
 ```
-root = Card("依赖体积", [tbl], "gzip 后")
-tbl = Table(["包", "体积"], [["react", "142KB"], ["zod", "58KB"]])
+root = Card("Bundle size", [tbl], "after gzip")
+tbl = Table(["package", "size"], [["react", "142KB"], ["zod", "58KB"]])
 ```
 
-并列的区块用 Row 或 Stack 隔开：
+Side-by-side blocks go in a Row or Stack:
 
 ```
 root = Row([a, b], "m")
-a = Alert("warn", "构建耗时 +32%")
-b = Badge("待评审", "info")
+a = Alert("warn", "Build time +32%")
+b = Badge("Needs review", "info")
 ```
 
-## 常见错误
+## Common mistakes
 
-| 错误 | 后果 |
+| Mistake | Consequence |
 | --- | --- |
-| 写成 `Card(title: "x")` 命名参数 | **静默不生效**，参数是位置的 |
-| 定义了变量但没人引用 | **静默丢弃**，必须出现在父节点的 children/items 里 |
-| 用 Markdown 包着代码 | 整个 lang 解析失败 |
-| 数值位置传了字符串 | 类型不符，节点整块不渲染 |
-| 把长段说明塞进 Text | 界面上难读，说明放正文 markdown |
+| Writing named arguments like `Card(title: "x")` | **Silently does nothing** — arguments are positional |
+| Defining a variable nobody references | **Silently dropped** — it must appear in a parent's children/items |
+| Wrapping the code in Markdown | The whole lang fails to parse |
+| Passing a string where a number is expected | Type mismatch, the whole node does not render |
+| Stuffing a long explanation into Text | Hard to read in the UI; put explanations in the markdown body |
 
-## 校验
+## Validation
 
-工具会解析你给的 lang 并把错误原样返回。**报错就修 lang 重调**，不要改用 markdown 糊过去 —— 用户要的是界面。
+The tool parses the lang you give it and returns any error verbatim. **When it errors, fix the
+lang and call again** — do not paper over it with markdown; the user asked for a UI.
