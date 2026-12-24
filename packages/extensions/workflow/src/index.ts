@@ -49,6 +49,7 @@ import * as crypto from "node:crypto";
 import * as os from "node:os";
 import { execSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { Type } from "typebox";
 import {
   RUNS_DIR,
   flushAll as flushRunHistory,
@@ -251,6 +252,60 @@ function drainRunQueue(): void {
     const job = runQueue.shift()!;
     launchRun(job.wf, job.state, job.input);
   }
+}
+
+/**
+ * codemode 起的运行（单节点 / 整张图）也要占 workflow 的并发槽位，否则脚本里一个循环
+ * 就能拉起十几个节点子进程。满了就等——这里没有页面可排队，等和排队的语义一样。
+ */
+async function waitForRunSlot(signal?: AbortSignal): Promise<void> {
+  while (activeRuns >= MAX_CONCURRENT_RUNS) {
+    if (signal?.aborted) throw new Error("已中止：没等到运行槽位");
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  activeRuns++;
+}
+
+/** 归还槽位，顺手把排队等着的 workflow 放一个出来 */
+function releaseRunSlot(): void {
+  activeRuns = Math.max(0, activeRuns - 1);
+  drainRunQueue();
+}
+
+/**
+ * codemode 嵌套保护：层数由父进程通过 WORKFLOW_CM_DEPTH 传下去。
+ * 节点子进程自己是不加载本扩展的（--no-extensions + 只放行 guard），但节点派的子代理
+ * 会加载用户配置里的扩展，所以理论上可以自己套自己。返回当前层数。
+ */
+function codemodeDepthWithinLimit(): number {
+  const depth = Number(process.env.WORKFLOW_CM_DEPTH ?? 0) || 0;
+  const maxDepth = Math.max(1, Number(process.env.WORKFLOW_CM_MAX_DEPTH ?? 2) || 2);
+  if (depth >= maxDepth) {
+    throw new Error(
+      `codemode 的 workflow 嵌套已达上限（${maxDepth} 层）：当前会话本身就跑在 workflow 节点里，不要再往下套。` +
+        `把活在这层直接做完，或调大 WORKFLOW_CM_MAX_DEPTH。`,
+    );
+  }
+  return depth;
+}
+
+/**
+ * 这张图这次用多少轮循环预算。
+ * 默认是用户在编辑器里配的那个值（存盘时写进图的 globalMaxLoops），参数显式给了才覆盖 ——
+ * codemode 不该拿自己的默认值悄悄顶掉用户配的预算。没配就落到编辑器同样的默认 10。
+ */
+function effectiveMaxLoops(saved: { globalMaxLoops?: number }, override?: unknown): number {
+  const clamp = (value: number) => Math.min(Math.max(1, Math.floor(value)), 100);
+  const asked = Number(override);
+  if (Number.isFinite(asked) && asked > 0) return clamp(asked);
+  const configured = Number(saved?.globalMaxLoops);
+  if (Number.isFinite(configured) && configured > 0) return clamp(configured);
+  return 10;
+}
+
+/** 节点输出塞进 structuredContent 前截一下：整图所有节点全量吐给脚本会把上下文撑爆 */
+function clipOutput(text: string, max = 4000): string {
+  return text.length > max ? `${text.slice(0, max)}… [截断，原文 ${text.length} 字符]` : text;
 }
 const wsClients: WsClient[] = [];
 const registeredCustomTools = new Map<string, CustomTool>();
@@ -1080,7 +1135,7 @@ function launchRun(wf: Workflow, state: RunState, input: string): void {
  *
  * 无环图上与原行为一致：每个节点只跑一次，且等上游都跑完（同 wave 并发）。
  */
-async function runWorkflow(wf: Workflow, state: RunState, input: string, signal: AbortSignal): Promise<void> {
+async function runWorkflow(wf: Workflow, state: RunState, input: string, signal: AbortSignal, cmDepth?: number): Promise<void> {
   const isForBody = (id: string) => wf.edges.some(e => e.sourcePort === "body" && e.target === id);
   const outputId = wf.nodes.find(n => n.type === "output")!.id;
   const budget = Number.isFinite(wf.globalMaxLoops) && wf.globalMaxLoops > 0 ? wf.globalMaxLoops : 10;
@@ -1150,7 +1205,7 @@ async function runWorkflow(wf: Workflow, state: RunState, input: string, signal:
       state.currentStep = node.id;
       broadcast("run:state", { workflowId: wf.id, state });
       if (node.type === "input") ns.output = input;
-      else if (node.type === "agent") ns.output = await executeAgentNode(node, collectUpstream(node.id, wf, state), signal, { workflowId: wf.id, iteration: execs });
+      else if (node.type === "agent") ns.output = await executeAgentNode(node, collectUpstream(node.id, wf, state), signal, { workflowId: wf.id, iteration: execs, cmDepth });
       else if (node.type === "if") {
         const value = activeIncoming(node.id, wf, state).map(e => sourceOutput(e, wf, state)).join("\n");
         ns.output = evaluateIf(node, value) ? "true" : "false";
@@ -1164,7 +1219,7 @@ async function runWorkflow(wf: Workflow, state: RunState, input: string, signal:
             const result = state.results[body.id]!;
             result.status = "running";
             broadcast("run:state", { workflowId: wf.id, state });
-            result.output = await executeAgentNode(body, `${collectUpstream(node.id, wf, state)}\n\n循环第 ${i + 1}/${node.config.loopCount} 次`, signal, { workflowId: wf.id, iteration: i + 1 });
+            result.output = await executeAgentNode(body, `${collectUpstream(node.id, wf, state)}\n\n循环第 ${i + 1}/${node.config.loopCount} 次`, signal, { workflowId: wf.id, iteration: i + 1, cmDepth });
             if (signal.aborted) return;
             result.iterations = (result.iterations ?? 0) + 1;
             result.status = "done";
@@ -1568,7 +1623,9 @@ async function executeAgentNode(
   node: WorkflowNode,
   upstream: string,
   signal?: AbortSignal,
-  runCtx?: { workflowId: string; iteration?: number },
+  // cmDepth：codemode 起的节点带的嵌套层数，往下传给子进程（子代理会加载用户配置里的
+  // workflow 扩展，不传这个计数器就能自己套自己）
+  runCtx?: { workflowId: string; iteration?: number; cmDepth?: number },
 ): Promise<string> {
   // 构造 prompt
   const toolInfo = buildToolInfo(node, Boolean(runCtx && runTokens.has(runCtx.workflowId)));
@@ -1627,6 +1684,8 @@ async function executeAgentNode(
     envExtra.WORKFLOW_NODE_LABEL = node.label;
     if (runCtx.iteration !== undefined) envExtra.WORKFLOW_ITERATION = String(runCtx.iteration);
   }
+  // 嵌套计数：不管有没有提问通道都要往下传，不然子代理那一层就断链了
+  if (runCtx?.cmDepth !== undefined) envExtra.WORKFLOW_CM_DEPTH = String(runCtx.cmDepth + 1);
 
   // 节点派出的子代理（allowSubagent）默认用什么模型；顺便把「本次节点跑的是哪个命令」
   // 传下去 —— 子代理按 PI_SUBAGENT_BIN → WORKFLOW_AGENT_COMMAND → 品牌推断挑二进制，
@@ -2050,6 +2109,408 @@ async function ensureServer(): Promise<number> {
 
 export default function (pi: ExtensionAPI) {
   piRef = pi;
+
+  // workflow_run_agent —— 让 agent 在 codemode 脚本里按需跑一个 workflow 的 agent 节点。
+  // 节点能力全部复用 executeAgentNode（模型 + 兜底链、工具白名单/黑名单、自定义工具、
+  // MCP、节点超时、中止），运行也照常记进 workflow 的运行历史。
+  // 编排那一层（多节点/回边/循环）不在这里：codemode 脚本用 JS 直接写就是了。
+  const AGENT_NODE_PARAMS = Type.Object({
+    label: Type.Optional(Type.String({ description: "Node name for logs, e.g. coder / reviewer" })),
+    input: Type.String({ description: "Task or upstream input for this node" }),
+    systemPrompt: Type.Optional(Type.String({ description: "System prompt / role instructions" })),
+    model: Type.Optional(Type.String({ description: "Primary model id (optional)" })),
+    fallbackModels: Type.Optional(
+      Type.Array(Type.String(), { description: "Fallback model ids tried in order if primary fails" }),
+    ),
+    tools: Type.Optional(Type.Array(Type.String(), { description: "Tool whitelist for this node" })),
+    disabledTools: Type.Optional(Type.Array(Type.String(), { description: "Tool blacklist for this node" })),
+    extensions: Type.Optional(
+      Type.Array(Type.String(), { description: "Extra pi extension paths to load for this node" }),
+    ),
+    mcpConfig: Type.Optional(Type.String({ description: "Optional MCP config path" })),
+    mcpServers: Type.Optional(
+      Type.Array(Type.String(), {
+        description:
+          "MCP server names (as in the MCP config) this node may use; each becomes a custom tool of type mcp",
+      }),
+    ),
+    allowAsk: Type.Optional(
+      Type.Boolean({
+        description:
+          "Let this node call ask_user (长轮询等人回答，没人答就按超时带假设继续). Blocks the script until answered.",
+      }),
+    ),
+  });
+
+  const AGENT_NODE_OUTPUT = Type.Object({
+    output: Type.String({ description: "Final text output from the agent node" }),
+    nodeId: Type.String(),
+    label: Type.String(),
+    model: Type.Optional(Type.String()),
+    durationMs: Type.Number(),
+  });
+
+  pi.registerTool({
+    name: "workflow_run_agent",
+    label: "Workflow Run Agent",
+    description:
+      "Run an isolated workflow agent node with a chosen model, fallbackModels, systemPrompt, and tool restrictions. Ideal for calling in loops or in parallel from codemode.",
+    promptSnippet: "Run one workflow agent node in its own subprocess, with its own model, system prompt and tool set",
+    promptGuidelines: [
+      "Call workflow_run_agent from a codemode script when a subtask needs its own model, system prompt or tool set; treat one call as one workflow node and write the loop / fan-out / branching in JS.",
+      "`allowAsk: true` lets the node ask the human mid-run and blocks until they answer or the ask times out, so it needs a human watching — leave it off for unattended loops.",
+    ],
+    // 只从 codemode 脚本里调（exposure: codemode 的工具不进模型的工具清单，
+    // 但会出现在 codemode 的 system prompt 段里，脚本里按名字就能调）
+    exposure: "codemode",
+    parameters: AGENT_NODE_PARAMS,
+    outputSchema: AGENT_NODE_OUTPUT,
+
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      const depth = codemodeDepthWithinLimit();
+
+      const node: WorkflowNode = {
+        id: `cm-${crypto.randomUUID().slice(0, 8)}`,
+        type: "agent",
+        label: params.label || "agent",
+        position: { x: 0, y: 0 },
+        config: {
+          systemPrompt: params.systemPrompt,
+          model: params.model,
+          fallbackModels: params.fallbackModels,
+          tools: params.tools,
+          disabledTools: params.disabledTools,
+          extensions: params.extensions,
+          mcpConfig: params.mcpConfig,
+          // MCP 只认 customTools 里的 mcp 条目：只给 mcpConfig 的话 resolveCustomTools
+          // 直接返回，适配器和 --mcp-config 都不会挂上（编辑器里也是同一个规则）。
+          customTools: (params.mcpServers ?? []).map(name => ({
+            name,
+            description: `MCP server ${name}`,
+            type: "mcp" as const,
+            source: name,
+          })),
+        },
+      };
+
+      const startedAt = Date.now();
+      const modelTag = node.config.model ? ` [${node.config.model}]` : "";
+      const statusKey = `workflow-agent-${node.id}`;
+      const runId = `cm-${Date.now()}-${node.id}`;
+      const allowAsk = params.allowAsk === true;
+
+      const reportProgress = () => {
+        const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+        const msg = `workflow node "${node.label}"${modelTag} running... (${elapsedSec}s)`;
+        ctx?.ui?.setStatus(statusKey, msg);
+        onUpdate?.({
+          content: [{ type: "text", text: msg }],
+          details: { nodeId: node.id, label: node.label, model: node.config.model, elapsedSec },
+        });
+      };
+
+      await waitForRunSlot(signal);
+
+      // 自己的 controller：调用方中止和 /workflow stop（stopServer 会 abort runControllers）都能收掉它
+      const controller = new AbortController();
+      const abortFromCaller = () => controller.abort();
+      if (signal?.aborted) controller.abort();
+      else signal?.addEventListener("abort", abortFromCaller, { once: true });
+      runControllers.set(runId, controller);
+
+      // allowAsk 才建这两样：runTokens 在，节点子进程才会拿到 WORKFLOW_ASK_URL/进度地址；
+      // runStates 在，/api/ask 才认这次运行（不在就直接 409 判成已结束）。
+      if (allowAsk) {
+        // 提问通道跑在本进程的 HTTP 服务上，页面/命令都没开时它可能还没起来。
+        // 起不来不算失败：节点照样跑，只是 ask_user 会报「通道不可用」自己拿主意。
+        try {
+          await ensureServer();
+        } catch (err) {
+          process.stderr.write(
+            `[workflow] codemode 节点 ${node.label} 的提问通道没起来：${err instanceof Error ? err.message : String(err)}\n`,
+          );
+        }
+        runTokens.set(runId, crypto.randomBytes(16).toString("hex"));
+        runStates.set(runId, { status: "running", iteration: 0, results: { [node.id]: { status: "running" } } });
+      }
+
+      reportProgress();
+      const timer = setInterval(reportProgress, 1000);
+
+      startRun({
+        runId,
+        workflowId: runId,
+        workflowName: `codemode: ${node.label}`,
+        input: params.input,
+        nodeLabels: { [node.id]: node.label },
+      });
+      observeRun(runId, {
+        status: "running",
+        currentStep: node.id,
+        results: { [node.id]: { status: "running" } },
+      });
+
+      try {
+        const output = await executeAgentNode(node, params.input, controller.signal, {
+          workflowId: runId,
+          cmDepth: depth,
+        });
+        const durationMs = Date.now() - startedAt;
+        observeRun(runId, {
+          status: "done",
+          finalOutput: output,
+          results: { [node.id]: { status: "done", output } },
+        });
+
+        const structuredContent = {
+          output,
+          nodeId: node.id,
+          label: node.label,
+          ...(node.config.model ? { model: node.config.model } : {}),
+          durationMs,
+        };
+        return {
+          content: [{ type: "text", text: output }],
+          details: structuredContent,
+          structuredContent,
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        observeRun(runId, {
+          status: "error",
+          currentStep: node.id,
+          error: message,
+          results: { [node.id]: { status: "error", error: message } },
+        });
+        throw err;
+      } finally {
+        clearInterval(timer);
+        ctx?.ui?.setStatus(statusKey, undefined);
+        // 收尾顺序：先结掉还挂着的提问（子进程已在上面中止），再撤掉这次运行的身份
+        cancelAsksFor(runId);
+        runControllers.delete(runId);
+        runTokens.delete(runId);
+        runStates.delete(runId);
+        signal?.removeEventListener("abort", abortFromCaller);
+        releaseRunSlot(); // 腾出一个槽位，排队的 workflow 该跑了
+      }
+    },
+  });
+
+  // ── workflow_run_graph：把人和编辑器画好、存盘的整张图当成一个可调用单元 ──
+  // 编排引擎本来就是独立函数（validateWorkflow + runWorkflow），这里只是换个入口：
+  // 按 id 读存盘图 → 跑完整张图 → 把 finalOutput 和各节点结果交回去。
+  // 只收存盘图（不接内联 nodes/edges）：节点 id 和端口（out|true|false|body|done）是运行期
+  // 才报错的 DSL，让人在编辑器里画、模型只负责挑图调用，比让模型现写一张图稳当得多。
+  const GRAPH_PARAMS = Type.Object({
+    list: Type.Optional(
+      Type.Boolean({
+        description: "只列出存盘的工作流（id / 名字 / 节点数 / 循环上限），不跑任何东西；给了它就忽略其余参数",
+      }),
+    ),
+    workflowId: Type.Optional(Type.String({ description: "要跑的存盘工作流 id（先 list: true 看）" })),
+    input: Type.Optional(Type.String({ description: "本次运行的输入，喂给 Input 节点" })),
+    globalMaxLoops: Type.Optional(
+      Type.Number({
+        description:
+          "覆盖图里配的循环上限（1–100）。不给就用用户在编辑器里配的那个值——codemode 不该悄悄换成自己的默认值",
+      }),
+    ),
+    allowAsk: Type.Optional(
+      Type.Boolean({ description: "让图里的节点能调 ask_user（阻塞到有人回答或超时）；无人值守的循环里别开" }),
+    ),
+  });
+
+  const GRAPH_OUTPUT = Type.Object({
+    workflows: Type.Optional(
+      Type.Array(
+        Type.Object({
+          id: Type.String(),
+          name: Type.String(),
+          nodes: Type.Number(),
+          globalMaxLoops: Type.Number({ description: "跑这张图会给它用的循环上限" }),
+          updatedAt: Type.Number(),
+        }),
+      ),
+    ),
+    finalOutput: Type.Optional(Type.String()),
+    runId: Type.Optional(Type.String()),
+    globalMaxLoops: Type.Optional(Type.Number({ description: "这次运行实际用的循环上限" })),
+    waves: Type.Optional(Type.Number({ description: "superstep 波次数：每推进一轮节点 +1" })),
+    durationMs: Type.Optional(Type.Number()),
+    nodes: Type.Optional(
+      Type.Record(
+        Type.String(),
+        Type.Object({
+          label: Type.String(),
+          status: Type.String(),
+          iterations: Type.Optional(Type.Number()),
+          output: Type.Optional(Type.String()),
+          error: Type.Optional(Type.String()),
+        }),
+      ),
+    ),
+  });
+
+  pi.registerTool({
+    name: "workflow_run_graph",
+    label: "Workflow Run Graph",
+    description:
+      "Run a whole saved workflow graph (one drawn and saved in the workflow editor) as a single call and get its final output. Pass list: true first to find the id.",
+    promptSnippet: "Run a saved workflow graph end to end, or list the saved graphs",
+    promptGuidelines: [
+      "Orchestrate in codemode JS by default; reach for workflow_run_graph when the graph already exists (list: true shows the ids) or when you want its per-node run bookkeeping and loop budget.",
+      "globalMaxLoops defaults to the value the user configured for that graph; only pass it to change that budget on purpose.",
+    ],
+    exposure: "codemode",
+    parameters: GRAPH_PARAMS,
+    outputSchema: GRAPH_OUTPUT,
+
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      // list：把存盘图摊开（id / 名字 / 节点数 / 这次会给它用的循环上限）
+      if (params.list === true) {
+        const rows = listSavedWorkflows().map(item => {
+          let nodes = 0;
+          let loops = effectiveMaxLoops({});
+          try {
+            const saved = JSON.parse(fs.readFileSync(savedPath(item.id), "utf8")) as Workflow;
+            nodes = saved.nodes?.length ?? 0;
+            loops = effectiveMaxLoops(saved);
+          } catch { /* 读不动的图就报 0，至少 id 和名字还在 */ }
+          return { id: item.id, name: item.name, nodes, globalMaxLoops: loops, updatedAt: item.updatedAt };
+        });
+        const text = rows.length
+          ? `存盘的工作流：\n` +
+            rows.map(r => `- ${r.name} · id=${r.id} · ${r.nodes} 个节点 · globalMaxLoops=${r.globalMaxLoops}`).join("\n")
+          : "还没有存盘的工作流：让对方在 /workflow 编辑器里画完点保存";
+        const structuredContent = { workflows: rows };
+        return { content: [{ type: "text", text }], details: structuredContent, structuredContent };
+      }
+
+      const depth = codemodeDepthWithinLimit();
+      const workflowId = String(params.workflowId ?? "").trim();
+      const input = String(params.input ?? "");
+      if (!workflowId) throw new Error("要跑图就给 workflowId；不知道有哪些就先调 list: true");
+      if (!input.trim()) throw new Error("要跑图就给 input（会喂给 Input 节点）");
+
+      const file = savedPath(workflowId); // 顺带校验 id 格式
+      if (!fs.existsSync(file)) throw new Error(`没有这个存盘工作流：${workflowId}（先 list: true 看现存哪些）`);
+      const saved = JSON.parse(fs.readFileSync(file, "utf8")) as Workflow;
+
+      const startedAt = Date.now();
+      const runId = `cmg-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+      const loops = effectiveMaxLoops(saved, params.globalMaxLoops);
+      const wf: Workflow = {
+        ...saved,
+        // 用本次运行的 id：不占用存盘图的身份，同一张图可以同时在编辑器里跑
+        id: runId,
+        name: `codemode: ${saved.name}`,
+        globalMaxLoops: loops,
+        maxUpstreamLength: saved.maxUpstreamLength ?? 8000,
+        createdAt: saved.createdAt ?? startedAt,
+        updatedAt: Date.now(),
+      };
+      validateWorkflow(wf, true);
+
+      const state: RunState = { status: "running", iteration: 0, results: {}, pendingAsks: [] };
+      for (const node of wf.nodes) state.results[node.id] = { status: "pending" };
+
+      const statusKey = `workflow-graph-${runId}`;
+      const allowAsk = params.allowAsk === true;
+
+      const reportProgress = () => {
+        const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+        const current = wf.nodes.find(n => n.id === state.currentStep)?.label;
+        const msg = `workflow graph "${saved.name}" running...${current ? ` (${current})` : ""} (${elapsedSec}s)`;
+        ctx?.ui?.setStatus(statusKey, msg);
+        onUpdate?.({
+          content: [{ type: "text", text: msg }],
+          details: { runId, workflowName: saved.name, currentNode: current, elapsedSec },
+        });
+      };
+
+      await waitForRunSlot(signal);
+
+      const controller = new AbortController();
+      const abortFromCaller = () => controller.abort();
+      if (signal?.aborted) controller.abort();
+      else signal?.addEventListener("abort", abortFromCaller, { once: true });
+      runControllers.set(runId, controller);
+
+      // 图的 state 本来就要造（runWorkflow 要它），顺手挂进 runStates —— /api/ask 和
+      // /workflow ask 认的是它。ask 令牌只在 allowAsk 时发，否则节点子进程拿不到 ask 地址，
+      // 也就不会莫名其妙卡在问人上。
+      runStates.set(runId, state);
+      if (allowAsk) {
+        try {
+          await ensureServer();
+        } catch (err) {
+          process.stderr.write(
+            `[workflow] codemode 图 ${saved.name} 的提问通道没起来：${err instanceof Error ? err.message : String(err)}\n`,
+          );
+        }
+        runTokens.set(runId, crypto.randomBytes(16).toString("hex"));
+      }
+
+      reportProgress();
+      const timer = setInterval(reportProgress, 1000);
+
+      startRun({
+        runId,
+        workflowId: runId,
+        workflowName: wf.name,
+        input,
+        nodeLabels: Object.fromEntries(wf.nodes.map(n => [n.id, n.label])),
+        // 有快照才进得了 /workflow resume：续跑时已完成节点的输出直接复用，不重复花钱
+        workflowSnapshot: wf,
+      });
+
+      try {
+        await runWorkflow(wf, state, input, controller.signal, depth);
+        const durationMs = Date.now() - startedAt;
+        observeRun(runId, state); // 广播已经喂过历史，这里保证终态落盘
+
+        const nodes: Record<string, { label: string; status: string; iterations?: number; output?: string; error?: string }> = {};
+        for (const n of wf.nodes) {
+          const r = state.results[n.id];
+          nodes[n.id] = {
+            label: n.label,
+            status: r?.status ?? "pending",
+            ...(r?.iterations ? { iterations: r.iterations } : {}),
+            ...(r?.output !== undefined ? { output: clipOutput(r.output) } : {}),
+            ...(r?.error ? { error: r.error } : {}),
+          };
+        }
+
+        const structuredContent = {
+          finalOutput: state.finalOutput ?? "",
+          runId,
+          globalMaxLoops: loops,
+          waves: state.iteration,
+          durationMs,
+          nodes,
+        };
+        return {
+          content: [{ type: "text", text: state.finalOutput ?? "" }],
+          details: structuredContent,
+          structuredContent,
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        observeRun(runId, { status: "error", currentStep: state.currentStep, error: message, results: state.results });
+        throw err;
+      } finally {
+        clearInterval(timer);
+        ctx?.ui?.setStatus(statusKey, undefined);
+        cancelAsksFor(runId); // 先结掉还挂着的提问，再撤掉这次运行的身份
+        runControllers.delete(runId);
+        runTokens.delete(runId);
+        runStates.delete(runId);
+        signal?.removeEventListener("abort", abortFromCaller);
+        releaseRunSlot();
+      }
+    },
+  });
 
   pi.registerCommand("workflow", {
     description: "Open workflow editor — visually compose multi-agent pipelines",
