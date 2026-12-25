@@ -13,6 +13,7 @@
 
 import { join } from "node:path";
 import { MEMORY_DIR } from "./store.ts";
+import { envStr } from "../env.ts";
 import { embedDisabled, loadMemoryConfig } from "./config.ts";
 
 /** 当前配置的模型 id（`off` = 关掉向量，只跑关键词检索）。 */
@@ -20,7 +21,7 @@ export function modelId(): string {
 	return loadMemoryConfig().model;
 }
 
-const CACHE_DIR = process.env.PI_MEMORY_MODEL_DIR ?? join(MEMORY_DIR, "models");
+const CACHE_DIR = envStr("MEMORY_MODEL_DIR") ?? join(MEMORY_DIR, "models");
 /** 加载失败后多久再试，避免每次调用都卡在同一个错误上。 */
 const RETRY_AFTER_MS = 5 * 60_000;
 
@@ -68,7 +69,7 @@ export function explainEmbedderError(msg: string): string {
 		return "缺依赖 @huggingface/transformers（在扩展所在目录 npm install）";
 	}
 	if (/allowRemoteModels|not found locally|no such file/i.test(msg)) {
-		return "本地没有模型缓存且禁止下载（PI_MEMORY_OFFLINE=1），先跑 npm run memory:fetch";
+		return "本地没有模型缓存且禁止下载（LYU_MEMORY_OFFLINE=1 / PI_MEMORY_OFFLINE=1），先跑 npm run memory:fetch";
 	}
 	if (/ENOTFOUND|EAI_AGAIN|fetch failed|ETIMEDOUT|network/i.test(msg)) {
 		return "模型下不来：网络不可达，可先 npm run memory:fetch 预下载";
@@ -107,7 +108,7 @@ export async function getEmbedder(): Promise<Embedder | null> {
 			};
 			// cacheDir 必须在 pipeline() 之前设，否则默认写到 cwd
 			mod.env.cacheDir = CACHE_DIR;
-			if (process.env.PI_MEMORY_OFFLINE === "1") mod.env.allowRemoteModels = false;
+			if (envStr("MEMORY_OFFLINE") === "1") mod.env.allowRemoteModels = false;
 			const pipe = (await mod.pipeline("feature-extraction", config.model, {
 				dtype: config.dtype,
 			})) as Embedder;

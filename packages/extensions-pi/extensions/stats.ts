@@ -5,7 +5,7 @@
  * 这个扩展做三件事：
  *   1. `message_end` 累加本次会话的 token 与花费，显示在状态栏
  *   2. `/stats` 看本次会话 + 当日合计（按天落盘 `<agentDir>/stats.json`）
- *   3. 超过 `PI_DAILY_BUDGET`（美元）时提醒一次 —— 只提醒，不熔断
+ *   3. 超过 `LYU_DAILY_BUDGET`（美元）时提醒一次 —— 只提醒，不熔断
  *
  * 为什么只提醒不熔断：熔断会让人在关键任务中途被掐断，比花钱更难受。
  * 先把数字摆出来，让人自己决定。
@@ -14,6 +14,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { agentDir } from "../src/agent-dir.ts";
+import { envStr } from "../src/env.ts";
 
 interface DayTotals {
 	cost: number;
@@ -58,7 +59,7 @@ const kilo = (n: number): string => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : S
 export default function statsExtension(pi: any) {
 	let session: DayTotals = emptyDay();
 	let warned = false;
-	const budget = Number(process.env.PI_DAILY_BUDGET ?? "0");
+	const budget = Number(envStr("DAILY_BUDGET") ?? "0");
 
 	pi.on("session_start", async () => {
 		session = emptyDay();
@@ -145,7 +146,7 @@ export default function statsExtension(pi: any) {
 				}
 				lines.push(`  合计 $${fmt(total)}`);
 			}
-			if (budget > 0) lines.push("", `日预算 $${fmt(budget)}（PI_DAILY_BUDGET）`);
+			if (budget > 0) lines.push("", `日预算 $${fmt(budget)}（LYU_DAILY_BUDGET / PI_DAILY_BUDGET）`);
 			emit(lines.join("\n"));
 		},
 	});

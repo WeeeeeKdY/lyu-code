@@ -18,6 +18,7 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { exec } from "./exec.ts";
+import { envStr } from "./env.ts";
 
 export interface AnnotateRequest {
 	/** Markdown file to review. */
@@ -67,7 +68,7 @@ export function plannotatorBin(command?: string): string | undefined {
 	if (command) return command;
 	if (cachedBinary !== null) return cachedBinary;
 
-	const envBin = process.env.PI_PLANNOTATOR_BIN;
+	const envBin = envStr("PLANNOTATOR_BIN");
 	if (envBin) {
 		cachedBinary = envBin;
 		return cachedBinary;

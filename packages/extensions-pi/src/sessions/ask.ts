@@ -16,6 +16,7 @@
 
 import { spawn } from "node:child_process";
 import { defaultExtensions } from "../subagent/run.ts";
+import { envStr } from "../env.ts";
 
 export interface AskSessionOptions {
 	/** 对方会话的 jsonl 文件路径 */
@@ -45,10 +46,10 @@ export function askDepth(): number {
 
 /**
  * 用「当前这个引擎入口」起子进程：同一个引擎、同一个 node。
- * 环境变量 `PI_SESSION_ASK_BIN` 可覆盖（装成全局命令时指向 lux / pi）。
+ * 环境变量 `LYU_SESSION_ASK_BIN` 可覆盖（装成全局命令时指向 lux / pi）。
  */
 export function engineInvocation(argv: string[] = process.argv): { command: string; prefixArgs: string[] } {
-	const override = process.env.PI_SESSION_ASK_BIN;
+	const override = envStr("SESSION_ASK_BIN");
 	if (override) return { command: override, prefixArgs: [] };
 	const entry = argv[1];
 	// 只有「真引擎入口」（bin/lux.js 这类 .js/.mjs/.cjs）才拿 node 跑；
@@ -90,7 +91,8 @@ export async function askSession(options: AskSessionOptions): Promise<AskSession
 				...process.env,
 				PI_SESSION_ASK_DEPTH: String(askDepth() + 1),
 				// 子进程里不重复注入记忆、不弹批注页
-				PI_MEMORY_MODE: "off",
+				LYU_MEMORY_MODE: "off",
+				LUX_MEMORY_MODE: "off",
 				PI_ANNOTATE_DISABLE: "1",
 			},
 			stdio: ["ignore", "pipe", "pipe"],

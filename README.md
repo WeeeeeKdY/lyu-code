@@ -316,20 +316,22 @@ node tools/lyu-eval/run.mjs                              # 跑 cases/*.json（--
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `LYU_CODING_AGENT_DIR` | `~/.lyu/agent` | 配置目录（`PI_CODING_AGENT_DIR` 也认） |
-| `PI_GUARD_MODE` | `ask` | 门禁模式：`off` / `audit` / `ask` / `strict` |
-| `PI_GUARD_FAIL` | 放行 | `closed` = 门禁自身出错时改为拒 |
-| `PI_GUARD_WRITE_SCOPE` | `any` | `cwd` = 写只允许落在会话目录 + `allowWrite` |
-| `PI_MEMORY_MODE` | — | `off` 关掉整个记忆扩展（子代理会带） |
-| `PI_MEMORY_INJECT` | `brief` | 注入档位 `brief` / `full` / `off` |
-| `PI_MEMORY_MODEL` | `Xenova/bge-small-zh-v1.5` | 嵌入模型（覆盖 `memory.json`） |
-| `PI_MEMORY_MODEL_DTYPE` / `_POOLING` | `q8` / `cls` | onnx 精度 / 池化方式 |
-| `PI_MEMORY_ARCHIVE` | 开 | `0` = 关掉自动冷热归档 |
-| `PI_MEMORY_OFFLINE` | — | `1` = 禁联网下载模型 |
+| `LYU_GUARD_MODE` | `ask` | 门禁模式：`off` / `audit` / `ask` / `strict` |
+| `LYU_GUARD_FAIL` | 放行 | `closed` = 门禁自身出错时改为拒 |
+| `LYU_GUARD_WRITE_SCOPE` | `any` | `cwd` = 写只允许落在会话目录 + `allowWrite` |
+| `LYU_MEMORY_MODE` | — | `off` 关掉整个记忆扩展（子代理会带） |
+| `LYU_MEMORY_INJECT` | `brief` | 注入档位 `brief` / `full` / `off` |
+| `LYU_MEMORY_MODEL` | `Xenova/bge-small-zh-v1.5` | 嵌入模型（覆盖 `memory.json`） |
+| `LYU_MEMORY_MODEL_DTYPE` / `_POOLING` | `q8` / `cls` | onnx 精度 / 池化方式 |
+| `LYU_MEMORY_ARCHIVE` | 开 | `0` = 关掉自动冷热归档 |
+| `LYU_MEMORY_OFFLINE` | — | `1` = 禁联网下载模型 |
 | `LYU_TRACE_ENDPOINT` / `LYU_TRACE_TOKEN` | — | 设了就把 trace 自动上传到 trace 服务 |
 | `LYU_WORKFLOW_PORT` | `18789` | Workflow 服务端口 |
-| `PI_DAILY_BUDGET` | — | 当日花费（美元）超了提醒一次（只提醒，不熔断） |
-| `PI_SUBAGENT_DEPTH` | `2` | 子代理最大嵌套层数 |
+| `LYU_DAILY_BUDGET` | — | 当日花费（美元）超了提醒一次（只提醒，不熔断） |
 | `LYU_SERVE_PORT` / `LYU_SERVE_HOST` | `8790` / `127.0.0.1` | `lyu serve` 监听地址 |
+
+表里的变量以 `LYU_` 前缀为准（`LUX_` / `PI_` 前缀的同名变量也认——这些扩展同时以 `pi-*` 包
+发到 npm 给上游 pi 用），多个都设时优先级 `LUX_` > `LYU_` > `PI_`。
 
 （扩展相关的完整清单见 [`packages/extensions-pi/README.md`](packages/extensions-pi/README.md)；
 引擎层的见 `packages/agent/docs/environment-variables.md`。）

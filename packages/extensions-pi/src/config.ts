@@ -1,12 +1,13 @@
 /**
  * Configuration: defaults, then `~/.pi/agent/codegraph.json`, then
  * `<project-root>/.pi/codegraph.json` (project wins). Environment can hard
- * disable via `PI_CODEGRAPH_DISABLED=1`.
+ * disable via `LYU_CODEGRAPH_DISABLED=1`.
  */
 
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { envFlag, envStr } from "./env.ts";
 
 export type GateMode = "off" | "high" | "medium";
 
@@ -130,7 +131,7 @@ export function agentDir(): string {
 }
 
 export function loadConfig(cwd: string): Config {
-	if (process.env.PI_CODEGRAPH_DISABLED === "1" || process.env.PI_CODEGRAPH_DISABLED === "true") {
+	if (envFlag("CODEGRAPH_DISABLED")) {
 		return { ...structuredClone(DEFAULTS), enabled: false };
 	}
 
@@ -138,7 +139,7 @@ export function loadConfig(cwd: string): Config {
 
 	// Explicit override wins over both convention paths (handy for tests and for
 	// machine-specific setups that should not live in the repo).
-	const override = process.env.PI_CODEGRAPH_CONFIG;
+	const override = envStr("CODEGRAPH_CONFIG");
 	if (override) {
 		const fileConfig = readJsonFile(override);
 		if (fileConfig !== undefined) return mergeConfig(config, fileConfig);
@@ -192,12 +193,12 @@ export function mergePlannotatorConfig(base: PlannotatorConfig, patch: unknown):
 }
 
 export function loadPlannotatorConfig(cwd: string): PlannotatorConfig {
-	if (process.env.PI_PLANNOTATOR_AUTO_DISABLED === "1" || process.env.PI_PLANNOTATOR_AUTO_DISABLED === "true") {
+	if (envFlag("PLANNOTATOR_AUTO_DISABLED")) {
 		return { ...PLANNOTATOR_DEFAULTS, triggers: [...PLANNOTATOR_DEFAULTS.triggers], enabled: false };
 	}
 
 	let config = mergePlannotatorConfig(PLANNOTATOR_DEFAULTS, readJsonFile(join(agentDir(), "plannotator.json")));
-	const override = process.env.PI_PLANNOTATOR_AUTO_CONFIG;
+	const override = envStr("PLANNOTATOR_AUTO_CONFIG");
 	if (override) {
 		const fileConfig = readJsonFile(override);
 		if (fileConfig !== undefined) config = mergePlannotatorConfig(config, fileConfig);

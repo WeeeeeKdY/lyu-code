@@ -32,15 +32,16 @@ import { findSuperseded, supersedeThreshold } from "../src/memory/supersede.ts";
 import { appendRecord, loadStoreCached, storeCacheInfo, projectKey } from "../src/memory/store.ts";
 import type { MemoryRecord } from "../src/memory/types.ts";
 import { touchUsage } from "../src/memory/usage.ts";
+import { envStr } from "../src/env.ts";
 
 /** 会话空闲多久后落盘。太短会把中间态也记下来，太长进程被杀就丢了。 */
 const CAPTURE_DEBOUNCE_MS = 20_000;
 /** 首轮等嵌入器加载的上限。缓存命中约 250ms。 */
 const WAIT_FOR_EMBEDDER_MS = 600;
-/** 子代理会带 PI_MEMORY_MODE=off：它们不该重复注入记忆，也不该写记忆。 */
-const DISABLED = process.env.PI_MEMORY_MODE === "off";
-/** 冷热归档自动跑的开/关（PI_MEMORY_ARCHIVE=0 关掉；手动 /memory archive 仍可用）。 */
-const ARCHIVE_ENABLED = process.env.PI_MEMORY_ARCHIVE !== "0";
+/** 子代理会带 LYU_MEMORY_MODE=off：它们不该重复注入记忆，也不该写记忆。 */
+const DISABLED = envStr("MEMORY_MODE") === "off";
+/** 冷热归档自动跑的开/关（LYU_MEMORY_ARCHIVE=0 关掉；手动 /memory archive 仍可用）。 */
+const ARCHIVE_ENABLED = envStr("MEMORY_ARCHIVE") !== "0";
 
 /**
  * 注入档位。
@@ -55,7 +56,7 @@ const ARCHIVE_ENABLED = process.env.PI_MEMORY_ARCHIVE !== "0";
 type InjectMode = "off" | "brief" | "full";
 
 function resolveInjectMode(): InjectMode {
-	const raw = (process.env.LYU_MEMORY_INJECT ?? process.env.PI_MEMORY_INJECT ?? "").trim().toLowerCase();
+	const raw = (envStr("MEMORY_INJECT") ?? "").trim().toLowerCase();
 	if (raw === "off" || raw === "0" || raw === "no" || raw === "false") return "off";
 	if (raw === "full" || raw === "all") return "full";
 	return "brief";
@@ -85,7 +86,7 @@ interface SessionState {
 
 function logError(where: string, err: unknown): void {
 	// 只在显式调试时出声，正常运行一声不吭
-	if (process.env.PI_MEMORY_DEBUG !== "1") return;
+	if (envStr("MEMORY_DEBUG") !== "1") return;
 	console.error(`[memory] ${where}: ${err instanceof Error ? err.message : String(err)}`);
 }
 
@@ -101,7 +102,7 @@ async function persist(
 	explicitSupersedes: string[] = [],
 ): Promise<PersistOutcome> {
 	if (!record) return { ok: false, superseded: 0 };
-	if (process.env.PI_MEMORY_MODE === "off") return { ok: false, superseded: 0 };
+	if (envStr("MEMORY_MODE") === "off") return { ok: false, superseded: 0 };
 	try {
 		const vector = await embed(`${record.title}\n${record.text}`);
 		if (!vector) {
@@ -173,7 +174,7 @@ export default function memoryExtension(pi: any) {
 		} catch {
 			// notify 本身失败也不能影响会话
 		}
-		if (process.env.PI_MEMORY_DEBUG === "1") console.error(`[memory] 嵌入器不可用：${reason}`);
+		if (envStr("MEMORY_DEBUG") === "1") console.error(`[memory] 嵌入器不可用：${reason}`);
 	};
 
 	const flushCapture = async (): Promise<void> => {
@@ -331,7 +332,7 @@ export default function memoryExtension(pi: any) {
 				brief ? { maxBlockChars: BRIEF_MAX_BLOCK_CHARS, maxItemChars: BRIEF_MAX_ITEM_CHARS } : {},
 			);
 			if (!block) return;
-			if (process.env.PI_MEMORY_DEBUG === "1") {
+			if (envStr("MEMORY_DEBUG") === "1") {
 				// 只算长度不算内容：内容可能含敏感词，不该落日志
 				console.error(
 					`[memory] 注入 ${hits.length} 条 / ${block.length} 字符：${hits.map((h) => h.score.toFixed(2)).join(",")}`,

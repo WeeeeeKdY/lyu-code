@@ -25,12 +25,13 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { agentDir } from "../agent-dir.ts";
+import { envStr } from "../env.ts";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { MemoryRecord } from "./types.ts";
 
 export const MEMORY_DIR =
-	process.env.PI_MEMORY_DIR ?? join(agentDir(), "memory");
+	envStr("MEMORY_DIR") ?? join(agentDir(), "memory");
 const RECORDS = "records.jsonl";
 const VECTORS = "vectors.f32";
 const META = "meta.json";

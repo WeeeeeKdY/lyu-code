@@ -317,20 +317,23 @@ See `tools/lyu-eval/README.md`.
 | Variable | Default | Meaning |
 |---|---|---|
 | `LYU_CODING_AGENT_DIR` | `~/.lyu/agent` | Config directory (`PI_CODING_AGENT_DIR` also accepted) |
-| `PI_GUARD_MODE` | `ask` | Guard mode: `off` / `audit` / `ask` / `strict` |
-| `PI_GUARD_FAIL` | allow | `closed` = block when the guard itself errors |
-| `PI_GUARD_WRITE_SCOPE` | `any` | `cwd` = writes only under the session cwd + `allowWrite` |
-| `PI_MEMORY_MODE` | — | `off` disables the whole memory extension (subagents set it) |
-| `PI_MEMORY_INJECT` | `brief` | Injection profile: `brief` / `full` / `off` |
-| `PI_MEMORY_MODEL` | `Xenova/bge-small-zh-v1.5` | Embedding model (overrides `memory.json`) |
-| `PI_MEMORY_MODEL_DTYPE` / `_POOLING` | `q8` / `cls` | ONNX dtype / pooling |
-| `PI_MEMORY_ARCHIVE` | on | `0` disables automatic hot/cold archiving |
-| `PI_MEMORY_OFFLINE` | — | `1` forbids downloading the model |
+| `LYU_GUARD_MODE` | `ask` | Guard mode: `off` / `audit` / `ask` / `strict` |
+| `LYU_GUARD_FAIL` | allow | `closed` = block when the guard itself errors |
+| `LYU_GUARD_WRITE_SCOPE` | `any` | `cwd` = writes only under the session cwd + `allowWrite` |
+| `LYU_MEMORY_MODE` | — | `off` disables the whole memory extension (subagents set it) |
+| `LYU_MEMORY_INJECT` | `brief` | Injection profile: `brief` / `full` / `off` |
+| `LYU_MEMORY_MODEL` | `Xenova/bge-small-zh-v1.5` | Embedding model (overrides `memory.json`) |
+| `LYU_MEMORY_MODEL_DTYPE` / `_POOLING` | `q8` / `cls` | ONNX dtype / pooling |
+| `LYU_MEMORY_ARCHIVE` | on | `0` disables automatic hot/cold archiving |
+| `LYU_MEMORY_OFFLINE` | — | `1` forbids downloading the model |
 | `LYU_TRACE_ENDPOINT` / `LYU_TRACE_TOKEN` | — | When set, traces are uploaded to the trace server |
 | `LYU_WORKFLOW_PORT` | `18789` | Workflow service port |
-| `PI_DAILY_BUDGET` | — | Warn once when today's spend (USD) exceeds it (warn only) |
-| `PI_SUBAGENT_DEPTH` | `2` | Max subagent nesting depth |
+| `LYU_DAILY_BUDGET` | — | Warn once when today's spend (USD) exceeds it (warn only) |
 | `LYU_SERVE_PORT` / `LYU_SERVE_HOST` | `8790` / `127.0.0.1` | `lyu serve` listen address |
+
+Every variable here reads the `LYU_` name first (the `LUX_` and `PI_` names of the same variable
+are still accepted — these extensions also ship as `pi-*` packages for upstream pi); the order is
+`LUX_` > `LYU_` > `PI_`.
 
 (Extension-level variables: [`packages/extensions-pi/README.md`](packages/extensions-pi/README.md).
 Engine-level ones: `packages/agent/docs/environment-variables.md`.)

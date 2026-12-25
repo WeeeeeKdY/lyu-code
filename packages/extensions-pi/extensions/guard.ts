@@ -1,16 +1,16 @@
 /**
  * pi-guard：危险操作门禁 + 审计。
  *
- * 四种模式（`PI_GUARD_MODE`）：
+ * 四种模式（`LYU_GUARD_MODE`）：
  *   - `off`     什么都不做
  *   - `audit`   只记审计日志，不拦（观察期用，先看你平时到底跑什么）
  *   - `ask`     交互模式下弹确认，headless（`--print`、workflow 节点）直接拒绝（默认）
  *   - `strict`  ask 级也直接拒绝，只有 allow 放行
  *
  * **失败一律放行**（fail-open），因为「永不打断会话」优先：门禁自身出 bug
- * 不应该让用户连正常命令都跑不了。要反过来设 `PI_GUARD_FAIL=closed`。
+ * 不应该让用户连正常命令都跑不了。要反过来设 `LYU_GUARD_FAIL=closed`。
  *
- * 写操作作用域（可选）：`PI_GUARD_WRITE_SCOPE=cwd` 时，写文件落在会话目录（cwd）
+ * 写操作作用域（可选）：`LYU_GUARD_WRITE_SCOPE=cwd` 时，写文件落在会话目录（cwd）
  * 与 `guard.json` 的 `allowWrite` 白名单之外就要问。默认不启用 —— headless 下
  * 「写哪儿都要问」等于什么都做不了。
  *
@@ -33,14 +33,15 @@ import {
 	normalizeRepeatLimit,
 	DEFAULT_REPEAT_LIMIT,
 } from "../src/guard/repeat.ts";
+import { envStr } from "../src/env.ts";
 
 type Mode = "off" | "audit" | "ask" | "strict";
 
-const MODE = (process.env.PI_GUARD_MODE ?? "ask") as Mode;
-const FAIL_CLOSED = process.env.PI_GUARD_FAIL === "closed";
+const MODE = (envStr("GUARD_MODE") ?? "ask") as Mode;
+const FAIL_CLOSED = envStr("GUARD_FAIL") === "closed";
 const AUDIT_PATH = join(agentDir(), "guard-audit.jsonl");
 /** any（默认，上游行为）| cwd（把写收进会话目录 + 白名单） */
-const WRITE_SCOPE = process.env.PI_GUARD_WRITE_SCOPE === "cwd" ? "cwd" : "any";
+const WRITE_SCOPE = envStr("GUARD_WRITE_SCOPE") === "cwd" ? "cwd" : "any";
 
 interface GuardConfig {
 	/** 豁免的规则 id */
@@ -74,7 +75,7 @@ function loadConfig(): GuardConfig {
 }
 
 function audit(entry: Record<string, unknown>): void {
-	if (process.env.PI_GUARD_AUDIT === "0") return;
+	if (envStr("GUARD_AUDIT") === "0") return;
 	try {
 		mkdirSync(agentDir(), { recursive: true });
 		appendFileSync(
@@ -250,7 +251,7 @@ export default function guardExtension(pi: any) {
 					`豁免规则：${allowlist.size > 0 ? [...allowlist].join(", ") : "无"}`,
 					`重复调用检测：${config.repeatLimit > 0 ? `开（阈值 ${config.repeatLimit}，按进程计数）` : `关（guard.json 里 repeatLimit 写 ${DEFAULT_REPEAT_LIMIT} 开启）`}`,
 					`审计：${AUDIT_PATH}`,
-					`改模式：PI_GUARD_MODE=off|audit|ask|strict；写作用域：PI_GUARD_WRITE_SCOPE=cwd`,
+					`改模式：LYU_GUARD_MODE（或 PI_GUARD_MODE）=off|audit|ask|strict；写作用域：LYU_GUARD_WRITE_SCOPE（或 PI_GUARD_WRITE_SCOPE）=cwd`,
 				].join("\n"),
 			);
 		},

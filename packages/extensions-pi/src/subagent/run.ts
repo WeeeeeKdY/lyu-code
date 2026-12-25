@@ -16,6 +16,7 @@
 
 import { spawn } from "node:child_process";
 import { join } from "node:path";
+import { envStr } from "../env.ts";
 
 export interface SubagentOptions {
 	prompt: string;
@@ -70,12 +71,12 @@ export function envDefaultModel(
 /**
  * 子代理用哪个二进制。
  *
- * 以前就是 `PI_SUBAGENT_BIN ?? "pi"` —— 在 lyu / lyu 会话里那就是去启动**上游 pi**：
+ * 以前就是 `LYU_SUBAGENT_BIN ?? "pi"` —— 在 lyu / lyu 会话里那就是去启动**上游 pi**：
  * 不是同一个引擎，不读同一个 agent dir，模型、扩展、配置全不对，而且还可能根本没装。
  * 现在：先看显式覆盖，再看 workflow 节点透传的命令名，最后按「当前跑的是哪个 CLI」推。
  */
 export function piBinary(env: Record<string, string | undefined> = process.env): string {
-	const explicit = env.PI_SUBAGENT_BIN?.trim();
+	const explicit = envStr("SUBAGENT_BIN", env)?.trim();
 	if (explicit) return explicit;
 	const fromWorkflow = env.WORKFLOW_AGENT_COMMAND?.trim();
 	if (fromWorkflow) return fromWorkflow;
@@ -100,7 +101,7 @@ export function brandFromRuntime(
  * `~/.pi/agent/extensions/` 还是 `~/.lyu/agent/extensions/` 都找得到。
  */
 export function defaultExtensions(): string[] {
-	if (process.env.PI_GUARD_MODE === "off") return [];
+	if (envStr("GUARD_MODE") === "off") return [];
 	const guard = new URL("../../extensions/guard.ts", import.meta.url).pathname;
 	return [guard];
 }
@@ -128,7 +129,8 @@ export async function runSubagent(options: SubagentOptions): Promise<SubagentRes
 				...process.env,
 				PI_SUBAGENT_DEPTH: String(depth() + 1),
 				// 子代理不重复注入记忆，也不弹批注页
-				PI_MEMORY_MODE: "off",
+				LYU_MEMORY_MODE: "off",
+				LUX_MEMORY_MODE: "off",
 				PI_ANNOTATE_DISABLE: "1",
 			},
 			stdio: ["ignore", "pipe", "pipe"],

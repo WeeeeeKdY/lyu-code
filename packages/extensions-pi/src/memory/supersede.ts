@@ -30,6 +30,7 @@
  */
 
 import { cosine } from "./embed.ts";
+import { envStr } from "../env.ts";
 import { lexicalOverlap } from "./search.ts";
 import type { LoadedStore } from "./store.ts";
 import type { MemoryRecord } from "./types.ts";
@@ -46,7 +47,7 @@ const MAX_SUPERSEDE = 3;
 
 /** 读阈值。`0` / `off` 表示关闭冲突替换。 */
 export function supersedeThreshold(): number {
-	const raw = (process.env.LYU_MEMORY_SUPERSEDE ?? process.env.PI_MEMORY_SUPERSEDE ?? "")
+	const raw = (envStr("MEMORY_SUPERSEDE") ?? "")
 		.trim()
 		.toLowerCase();
 	if (!raw) return DEFAULT_SUPERSEDE_SIMILARITY;

@@ -1,11 +1,11 @@
 /**
  * 记忆嵌入模型的配置（**用户可改**）。
  *
- * 以前模型 id 只有 `PI_MEMORY_MODEL` 一个环境变量入口 —— 等于只有能在启动
+ * 以前模型 id 只有 `LYU_MEMORY_MODEL` 一个环境变量入口 —— 等于只有能在启动
  * 引擎之前设环境变量的人才改得动。现在跟 `guard.json` 一个路数：**改一个
  * JSON 文件就行**，优先级从高到低：
  *
- *   1. 环境变量 `PI_MEMORY_MODEL` / `PI_MEMORY_MODEL_DTYPE` / `PI_MEMORY_MODEL_POOLING`
+ *   1. 环境变量 `LYU_MEMORY_MODEL` / `LYU_MEMORY_MODEL_DTYPE` / `LYU_MEMORY_MODEL_POOLING`
  *      （临时覆盖、CI/测试用）
  *   2. `<agentDir>/memory.json`（用户直接改这个）
  *   3. 默认：`Xenova/bge-small-zh-v1.5` / `q8` / `cls`
@@ -21,6 +21,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { agentDir } from "../agent-dir.ts";
+import { envStr } from "../env.ts";
 
 /** 默认模型：中文检索效果/体积的平衡点（512 维，q8 约 23MB）。 */
 export const DEFAULT_EMBED_MODEL = "Xenova/bge-small-zh-v1.5";
@@ -71,11 +72,11 @@ export function normalizeEmbedConfig(
 ): MemoryEmbedConfig {
 	return {
 		model:
-			pickModel(env.PI_MEMORY_MODEL) ?? pickModel(raw.embedModel) ?? DEFAULT_EMBED_MODEL,
+			pickModel(envStr("MEMORY_MODEL", env)) ?? pickModel(raw.embedModel) ?? DEFAULT_EMBED_MODEL,
 		dtype:
-			pickDtype(env.PI_MEMORY_MODEL_DTYPE) ?? pickDtype(raw.embedDtype) ?? "q8",
+			pickDtype(envStr("MEMORY_MODEL_DTYPE", env)) ?? pickDtype(raw.embedDtype) ?? "q8",
 		pooling:
-			pickPooling(env.PI_MEMORY_MODEL_POOLING) ?? pickPooling(raw.embedPooling) ?? "cls",
+			pickPooling(envStr("MEMORY_MODEL_POOLING", env)) ?? pickPooling(raw.embedPooling) ?? "cls",
 	};
 }
 

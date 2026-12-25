@@ -231,7 +231,7 @@ export function isInsideDir(target: string, dir: string, cwd: string): boolean {
 /**
  * 写操作的作用域：cwd 与白名单目录之外的写要不要问。
  *
- * 只在把范围收进 cwd 时启用（`PI_GUARD_WRITE_SCOPE=cwd`）—— 默认不启用，
+ * 只在把范围收进 cwd 时启用（`LYU_GUARD_WRITE_SCOPE=cwd`）—— 默认不启用，
  * 因为「写哪儿都要问」在 headless（`-p`、workflow 节点）里等于什么都做不了。
  * 白名单目录（`guard.json` 的 `allowWrite`）永远放行。
  */

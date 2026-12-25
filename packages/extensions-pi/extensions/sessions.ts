@@ -11,7 +11,7 @@
  *   - **不自动注入**：会话清单不进上下文，模型要用才调（省 token；也避免「别人的会话」污染当前对话）
  *   - **被占用的会话不能问**：对方正在另一个进程里跑（有活着的 `.lock`）就拒 —— 引擎没有锁，两个写者会把上下文写岔
  *   - **默认只允许同 cwd**：跨目录要人点头（`ctx.ui.confirm` → ACP/HTTP 会弹审批），
- *     或显式设 `PI_SESSION_ASK_CROSS_CWD=1`
+ *     或显式设 `LYU_SESSION_ASK_CROSS_CWD=1`
  *   - **嵌套层数上限**：A 问 B、B 问 A 会转圈，`PI_SESSION_ASK_DEPTH` 到 2 就停
  */
 
@@ -21,6 +21,7 @@ import { dirname } from "node:path";
 import { createServer } from "node:http";
 import { Type } from "typebox";
 import { askDepth, askSession, MAX_ASK_DEPTH } from "../src/sessions/ask.ts";
+import { envStr } from "../src/env.ts";
 import { formatMails, sendMail, takePending } from "../src/sessions/mailbox.ts";
 import { decideAsk } from "../src/sessions/policy.ts";
 import { findLocalSession, listLocalSessions, readRecentMessages, type SessionSummary } from "../src/sessions/scan.ts";
@@ -389,7 +390,7 @@ export default function sessionsExtension(pi: any) {
 					target: session,
 					depth: askDepth(),
 					maxDepth: MAX_ASK_DEPTH,
-					crossCwdAllowed: process.env.PI_SESSION_ASK_CROSS_CWD === "1",
+					crossCwdAllowed: envStr("SESSION_ASK_CROSS_CWD") === "1",
 					pid: process.pid,
 				});
 				if ("reject" in decision) {
@@ -403,7 +404,7 @@ export default function sessionsExtension(pi: any) {
 							content: [
 								{
 									type: "text",
-									text: `${decision.needsConfirm} 默认只允许同目录 —— 要么让用户把 PI_SESSION_ASK_CROSS_CWD=1 打开，要么让用户自己问。`,
+									text: `${decision.needsConfirm} 默认只允许同目录 —— 要么让用户把 LYU_SESSION_ASK_CROSS_CWD=1（或 PI_SESSION_ASK_CROSS_CWD=1）打开，要么让用户自己问。`,
 								},
 							],
 							isError: true,
@@ -495,14 +496,14 @@ export default function sessionsExtension(pi: any) {
 				}
 
 				const ownCwd = String(ctx?.cwd ?? process.cwd());
-				if (resolve(session.cwd || "") !== resolve(ownCwd) && process.env.PI_SESSION_ASK_CROSS_CWD !== "1") {
+				if (resolve(session.cwd || "") !== resolve(ownCwd) && envStr("SESSION_ASK_CROSS_CWD") !== "1") {
 					const canAsk = ctx?.hasUI && typeof ctx.ui?.confirm === "function";
 					if (!canAsk) {
 						return {
 							content: [
 								{
 									type: "text",
-									text: `会话 ${shortId(session.sessionId)} 在另一个目录（${session.cwd}），当前目录是 ${ownCwd}。默认只允许同目录 —— 要么让用户把 PI_SESSION_ASK_CROSS_CWD=1 打开，要么让用户自己说。`,
+									text: `会话 ${shortId(session.sessionId)} 在另一个目录（${session.cwd}），当前目录是 ${ownCwd}。默认只允许同目录 —— 要么让用户把 LYU_SESSION_ASK_CROSS_CWD=1（或 PI_SESSION_ASK_CROSS_CWD=1）打开，要么让用户自己说。`,
 								},
 							],
 							isError: true,

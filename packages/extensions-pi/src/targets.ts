@@ -12,6 +12,7 @@ import { homedir } from "node:os";
 import { sep } from "node:path";
 import { join } from "node:path";
 import { exec } from "./exec.ts";
+import { envStr } from "./env.ts";
 
 export interface GitNexusRepo {
 	name: string;
@@ -104,7 +105,7 @@ export function parseJsonLoose<T = unknown>(raw: string): T | undefined {
 }
 
 function resolveCbmBin(configCommand?: string): string | undefined {
-	if (process.env.PI_CBM_BIN) return process.env.PI_CBM_BIN;
+	if (envStr("CBM_BIN")) return envStr("CBM_BIN")!;
 	if (configCommand) return configCommand;
 	const local = join(homedir(), ".local", "bin", "codebase-memory-mcp");
 	if (existsSync(local)) return local;
@@ -116,7 +117,7 @@ export function cbmBin(configCommand?: string): string {
 }
 
 export function gitnexusBin(configCommand?: string): string {
-	return process.env.PI_GITNEXUS_BIN || configCommand || "gitnexus";
+	return envStr("GITNEXUS_BIN") || configCommand || "gitnexus";
 }
 
 /** Ask codebase-memory-mcp for its indexed projects. */

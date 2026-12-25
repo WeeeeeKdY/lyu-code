@@ -1151,6 +1151,13 @@ check("嵌入配置：默认值 / 环境变量优先 / 写错的值退回默认"
 	});
 	// 环境变量压过 json（临时覆盖 / 测试用）
 	assert.equal(normalizeEmbedConfig({ embedModel: "x/y" }, { PI_MEMORY_MODEL: "env/model" }).model, "env/model");
+	// LUX_ 是首选名字，两个都设时它赢
+	assert.equal(
+		normalizeEmbedConfig({}, { LUX_MEMORY_MODEL: "lux/model", PI_MEMORY_MODEL: "pi/model" }).model,
+		"lux/model",
+	);
+	// 空字符串 = 没设，别把回退也一起挡掉
+	assert.equal(normalizeEmbedConfig({}, { LUX_MEMORY_MODEL: "", PI_MEMORY_MODEL: "pi/model" }).model, "pi/model");
 	// 拼错就退回默认，别让一个笔误把记忆搞死
 	const bad = normalizeEmbedConfig({ embedDtype: "q4", embedPooling: "max", embedModel: "   " }, {});
 	assert.equal(bad.dtype, "q8");
