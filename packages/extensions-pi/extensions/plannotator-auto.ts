@@ -26,7 +26,8 @@
 
 import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { agentDir, loadPlannotatorConfig, type PlannotatorConfig } from "../src/config.ts";
+import { agentDir } from "../src/agent-dir.ts";
+import { loadPlannotatorConfig, type PlannotatorConfig } from "../src/config.ts";
 import type { AgentEndEventLike, AgentMessageLike, CtxLike, InputEventLike, PiAutoApi } from "../src/pi-types.ts";
 import { annotateAndWait, plannotatorBin } from "../src/plannotator.ts";
 import { enableT3BrowserForPlannotator } from "../src/t3-browser.ts";

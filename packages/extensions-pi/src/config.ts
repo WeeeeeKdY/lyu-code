@@ -1,12 +1,18 @@
 /**
- * Configuration: defaults, then `~/.pi/agent/codegraph.json`, then
+ * Configuration: defaults, then `<agentDir>/codegraph.json`, then
  * `<project-root>/.pi/codegraph.json` (project wins). Environment can hard
  * disable via `LYU_CODEGRAPH_DISABLED=1`.
+ *
+ * `<agentDir>` comes from src/agent-dir.ts, the same resolver every other
+ * extension uses (`LYU_CODING_AGENT_DIR` → `PI_CODING_AGENT_DIR` → `PI_AGENT_DIR`
+ * → `~/.lyu/agent` → `~/.pi/agent`). This file used to carry its own copy that
+ * only read `PI_AGENT_DIR` and fell back to `~/.pi/agent`, so under lyu
+ * codegraph.json / plannotator.json were read from the wrong directory.
  */
 
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { agentDir } from "./agent-dir.ts";
 import { envFlag, envStr } from "./env.ts";
 
 export type GateMode = "off" | "high" | "medium";
@@ -124,10 +130,6 @@ function readJsonFile(path: string): unknown {
 	} catch {
 		return undefined;
 	}
-}
-
-export function agentDir(): string {
-	return process.env.PI_AGENT_DIR || join(homedir(), ".pi", "agent");
 }
 
 export function loadConfig(cwd: string): Config {
