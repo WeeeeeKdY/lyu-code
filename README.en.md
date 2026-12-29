@@ -11,21 +11,6 @@
 Lyu = vendored pi 1.10.0 engine + 12 bundled extensions + Workflow engine + ACP / serve transports
 ```
 
-## Why not a thin shell
-
-The first version did one thing: `import { main } from "pi"`, then `main(argv)`. That breaks the
-claim of being a separate product in three ways:
-
-- You still had to install global `pi`, and which version you got was your problem — "based on 1.10.0" was a lie
-- One upstream API change and the shell breaks; one upstream upgrade and the behaviour changes
-- Our extensions needed a separate `npm install` and manual linking into `~/.pi/agent/extensions/`
-
-Now the dist is vendored into the package (`scripts/vendor.mjs` applies a patch table for branding
-and fixes), the extensions are a package dependency, and the transports (`lyu acp` / `lyu serve`)
-ship with it — all three problems are gone.
-
----
-
 ## Key Features
 
 - **Vendored Engine**: Bundles the complete `pi 1.10.0` runtime and built-in extensions — pinned versions, zero global engine dependencies.
